@@ -2001,6 +2001,8 @@ mod exec_tests {
         assert_eq!(click_gap_ms(100), 25);
         assert_eq!(click_gap_ms(0), 1);
         assert_eq!(click_gap_ms(5000), 30);
+    }
+}
 
 // ---- 画面の補助（macro_window が使う）----
 //
