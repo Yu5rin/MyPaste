@@ -268,6 +268,29 @@ pub fn start() -> Worker {
     }
 }
 
+// ---- マクロの実行と、文字の置き換え（中身は実行の担当・監視の担当が作る） ----
+
+/// マクロを試しに実行する（キー割り当て画面の「テスト実行」から呼ぶ。すぐに戻る）。
+/// 画面を閉じて入力先を選ぶ時間を取るため、少し待ってから始め、始まる前にお知らせを出す。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn run_macro_test(_steps: Vec<crate::macros::Step>) {}
+
+/// 実行中のマクロを止める（`Esc` を押したとき、キーボードフックから呼ぶ。すぐに戻る）。
+#[allow(dead_code)] // キーボードフックから使う
+pub fn cancel_macro() {}
+
+/// マクロを実行している最中か（キーボードフックが、`Esc` で止める対象かを知るために使う）。
+#[allow(dead_code)] // キーボードフックから使う
+pub fn macro_running() -> bool {
+    false
+}
+
+/// 文字の置き換え（`Typed:` のきっかけ）の動作の実行を依頼する。打った略語を `erase` 文字ぶん
+/// Backspace で消してから `action` を実行し、`resend` があれば（区切りのキーを握りつぶしていた
+/// ときに）最後にそのキーを打ち直す。キーボードフックから呼ぶ。すぐに戻る。
+#[allow(dead_code)] // キーボードフックから使う
+pub fn dispatch_typed(_action: Action, _erase: usize, _resend: Option<Hotkey>) {}
+
 /// 動作の実行を依頼する（キーボードフックから呼ぶ。すぐに戻る）。
 pub fn dispatch(action: Action, held: Hotkey) {
     let window = WORKER_WINDOW.load(Ordering::SeqCst);

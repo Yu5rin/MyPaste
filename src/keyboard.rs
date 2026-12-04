@@ -350,6 +350,52 @@ unsafe fn is_typing_key(vk: u32) -> bool {
     ![0x11, 0x12, 0x5B, 0x5C].iter().any(|key| GetAsyncKeyState(*key) < 0)
 }
 
+// ---- キーの入力待ち受けと操作の記録（キー割り当て画面から使う。中身は監視の担当が作る） ----
+
+/// キーの入力待ち受けを始める。次に押された「きっかけ」（キーの組み合わせ・修飾キーだけ・
+/// 修飾キーの 2 回押し・マウスの中ボタンやサイドボタン・修飾キーつきのホイール）を 1 つ捕まえ、
+/// 元のアプリには届けずに握りつぶして、`hwnd` へメッセージ `msg` を送る。結果は
+/// [`capture_take`] で取り出す。`Esc`・15 秒の無操作・[`capture_cancel`] で取りやめる
+/// （取りやめたときも `msg` を送り、結果は `None`）。`distinguish_sides` が真なら、左右を区別して
+/// 書く（`RCtrl+A`）。偽なら、組み合わせでは左右を区別しない（`Ctrl+A`）。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn capture_start(_hwnd: isize, _msg: u32, _distinguish_sides: bool) {}
+
+/// 入力待ち受けを取りやめる。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn capture_cancel() {}
+
+/// 捕まえたきっかけを、設定の書き方（[`crate::hotkey_rules::Trigger::format`]）で取り出す。
+/// 取り出すと空になる。取りやめたときや、まだ無いときは `None`。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn capture_take() -> Option<String> {
+    None
+}
+
+/// 入力待ち受けの最中か。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn is_capturing() -> bool {
+    false
+}
+
+/// 操作の記録を始める。押されたキーとマウスのボタンを、そのまま元のアプリにも届けながら
+/// 覚える。`Pause` キー・120 秒・[`record_stop`] で終わる（`Pause` や時間切れで終わったときは、
+/// `hwnd` へメッセージ `msg` を送る）。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn record_start(_hwnd: isize, _msg: u32) {}
+
+/// 操作の記録を終え、覚えた出来事を返す（`Pause` キー自身は含めない）。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn record_stop() -> Vec<crate::macros::RecordedEvent> {
+    Vec::new()
+}
+
+/// 操作を記録している最中か。
+#[allow(dead_code)] // キー割り当て画面から使う
+pub fn is_recording() -> bool {
+    false
+}
+
 /// キーボードフックを解除する（リソースリーク防止のため終了時に必ず呼ぶ）。
 pub fn uninstall() {
     let mouse = MOUSE_HOOK_HANDLE.swap(0, Ordering::SeqCst);
