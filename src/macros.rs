@@ -1791,3 +1791,215 @@ mod tests {
         assert_eq!(compile_steps(&settings).unwrap(), steps);
     }
 }
+
+// ---- 実行の補助（macro_exec が使う）----
+//
+// マクロを実行するときの判断のうち、Win32 API に触れないもの。実際の実行は
+// [`crate::macro_exec`] が行う。
+
+/// 実行にかかってよい時間の上限（ミリ秒）。待ち時間の合計は [`MAX_TOTAL_MS`] までに検証して
+/// あるが、貼り付けの確かめや、応答しないアプリを待つ時間がそれに加わるので、少し余裕を持たせる。
+pub const RUN_TIME_LIMIT_MS: u64 = MAX_TOTAL_MS + 30_000;
+
+/// くり返しを展開せずに、実行する手順を順に指す（くり返しの印そのものは指さない）。
+///
+/// 指す順は [`expand`] と同じ（対応しない「くり返しここまで」は飛ばし、終わりの無いくり返しは
+/// 最後までをくり返す）。展開した手順の数の上限はここでは見ないので、実行する側で数える。
+#[derive(Debug, Default)]
+pub struct StepWalker {
+    /// 次に見る位置。
+    pc: usize,
+    /// 実行中のくり返し（始まりの位置, 終わりの位置, 残りの回数）。内側が後ろ。
+    loops: Vec<(usize, usize, u32)>,
+}
+
+impl StepWalker {
+    pub fn new() -> StepWalker {
+        StepWalker::default()
+    }
+
+    /// 次に実行する手順の位置。終わりなら `None`。
+    pub fn next(&mut self, steps: &[Step]) -> Option<usize> {
+        loop {
+            let at_end = self.pc >= steps.len();
+            if at_end && self.loops.is_empty() {
+                return None;
+            }
+            // 終わりの無いくり返しは、手順の最後を終わりとみなす。
+            if at_end || matches!(steps[self.pc], Step::LoopEnd) {
+                match self.loops.last_mut() {
+                    Some((start, end, remaining)) if at_end || *end == self.pc => {
+                        if *remaining > 0 {
+                            *remaining -= 1;
+                            self.pc = *start + 1;
+                        } else {
+                            self.pc = *end + 1;
+                            self.loops.pop();
+                        }
+                    }
+                    // 対応する始まりの無い「くり返しここまで」は飛ばす。
+                    _ => self.pc += 1,
+                }
+                continue;
+            }
+            match &steps[self.pc] {
+                Step::LoopStart { count } => {
+                    let end = loop_end_index(steps, self.pc).unwrap_or(steps.len());
+                    if *count == 0 {
+                        self.pc = end + 1;
+                    } else {
+                        self.loops.push((self.pc, end, count - 1));
+                        self.pc += 1;
+                    }
+                }
+                _ => {
+                    self.pc += 1;
+                    return Some(self.pc - 1);
+                }
+            }
+        }
+    }
+}
+
+/// 位置を、左上 `(left, top)`・幅 `width`・高さ `height` の四角の中に収める（端の画素まで）。
+/// 幅や高さが 0 以下なら、そのまま返す（画面の大きさを調べられなかったとき）。
+pub fn clamp_point(point: (i32, i32), left: i32, top: i32, width: i32, height: i32) -> (i32, i32) {
+    if width <= 0 || height <= 0 {
+        return point;
+    }
+    let right = left.saturating_add(width - 1);
+    let bottom = top.saturating_add(height - 1);
+    (point.0.clamp(left, right), point.1.clamp(top, bottom))
+}
+
+/// マウスを動かす先（画面の位置。画面の中に収める前）。`current` は今のマウスの位置、
+/// `window_origin` は前面のウィンドウの左上。必要なものが分からなければ `None`。
+pub fn move_destination(
+    mode: MoveMode,
+    x: i32,
+    y: i32,
+    current: Option<(i32, i32)>,
+    window_origin: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    let offset = |base: (i32, i32)| (base.0.saturating_add(x), base.1.saturating_add(y));
+    match mode {
+        MoveMode::Screen => Some((x, y)),
+        MoveMode::Window => window_origin.map(offset),
+        MoveMode::Relative => current.map(offset),
+    }
+}
+
+/// ホイール 1 目盛りの量（Windows の `WHEEL_DELTA`）。
+pub const WHEEL_NOTCH: i32 = 120;
+
+/// ホイールを `amount` 目盛り回す入力の、1 回ずつの量（正は上・奥へ）。1 目盛りずつに分けて
+/// 送る（大きな量を一度に送ると、1 目盛り分しか動かないアプリがある）。
+pub fn wheel_deltas(amount: i32) -> Vec<i32> {
+    let amount = amount.clamp(-MAX_WHEEL, MAX_WHEEL);
+    let step = if amount > 0 { WHEEL_NOTCH } else { -WHEEL_NOTCH };
+    vec![step; amount.unsigned_abs() as usize]
+}
+
+/// 続けてクリックするときの、ボタンを離してから次に押すまでの間（ミリ秒）。
+/// ダブルクリックと認められる間隔（`double_click_ms`）の 4 分の 1 以下で、30 ミリ秒まで。
+pub fn click_gap_ms(double_click_ms: u32) -> u32 {
+    (double_click_ms / 4).clamp(1, 30)
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+
+    fn wait(ms: u32) -> Step {
+        Step::Wait { ms }
+    }
+
+    fn walk_all(steps: &[Step]) -> Vec<Step> {
+        let mut walker = StepWalker::new();
+        let mut out = Vec::new();
+        while let Some(i) = walker.next(steps) {
+            out.push(steps[i].clone());
+            assert!(out.len() < 100_000, "終わらない");
+        }
+        out
+    }
+
+    #[test]
+    fn walker_matches_expand() {
+        let cases = vec![
+            vec![wait(1), wait(2)],
+            vec![Step::LoopStart { count: 3 }, wait(1), Step::LoopEnd, wait(2)],
+            vec![
+                wait(9),
+                Step::LoopStart { count: 2 },
+                wait(1),
+                Step::LoopStart { count: 3 },
+                wait(2),
+                Step::LoopEnd,
+                wait(3),
+                Step::LoopEnd,
+                wait(4),
+            ],
+            // 対応しない終わり・終わりの無いくり返し
+            vec![wait(1), Step::LoopEnd, wait(2)],
+            vec![Step::LoopStart { count: 2 }, wait(1), Step::LoopStart { count: 2 }, wait(2)],
+            vec![Step::LoopStart { count: 1 }, wait(1), Step::LoopEnd],
+            vec![Step::LoopStart { count: 0 }, wait(1), Step::LoopEnd, wait(2)],
+            vec![],
+        ];
+        for steps in cases {
+            assert_eq!(walk_all(&steps), expand(&steps), "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn walker_counts_nested_loops() {
+        let steps = vec![
+            Step::LoopStart { count: 10 },
+            Step::LoopStart { count: 10 },
+            wait(1),
+            Step::LoopEnd,
+            Step::LoopEnd,
+        ];
+        assert_eq!(walk_all(&steps).len(), 100);
+    }
+
+    #[test]
+    fn clamp_point_keeps_inside() {
+        // 左のモニターが負の位置にある仮想画面。
+        let (l, t, w, h) = (-1920, 0, 3840, 1080);
+        assert_eq!(clamp_point((100, 100), l, t, w, h), (100, 100));
+        assert_eq!(clamp_point((-5000, -10), l, t, w, h), (-1920, 0));
+        assert_eq!(clamp_point((5000, 5000), l, t, w, h), (1919, 1079));
+        // 大きさが分からないときは、そのまま。
+        assert_eq!(clamp_point((5000, -5), 0, 0, 0, 0), (5000, -5));
+    }
+
+    #[test]
+    fn move_destination_by_mode() {
+        let cur = Some((500, 400));
+        let win = Some((100, 50));
+        assert_eq!(move_destination(MoveMode::Screen, 10, 20, cur, win), Some((10, 20)));
+        assert_eq!(move_destination(MoveMode::Window, 10, 20, cur, win), Some((110, 70)));
+        assert_eq!(move_destination(MoveMode::Relative, -10, 20, cur, win), Some((490, 420)));
+        assert_eq!(move_destination(MoveMode::Window, 10, 20, cur, None), None);
+        assert_eq!(move_destination(MoveMode::Relative, 10, 20, None, win), None);
+        assert_eq!(move_destination(MoveMode::Screen, 10, 20, None, None), Some((10, 20)));
+    }
+
+    #[test]
+    fn wheel_deltas_one_notch_each() {
+        assert_eq!(wheel_deltas(3), vec![120, 120, 120]);
+        assert_eq!(wheel_deltas(-2), vec![-120, -120]);
+        assert!(wheel_deltas(0).is_empty());
+        assert_eq!(wheel_deltas(10_000).len(), MAX_WHEEL as usize);
+    }
+
+    #[test]
+    fn click_gap_inside_double_click_time() {
+        assert_eq!(click_gap_ms(500), 30);
+        assert_eq!(click_gap_ms(100), 25);
+        assert_eq!(click_gap_ms(0), 1);
+        assert_eq!(click_gap_ms(5000), 30);
+    }
+}

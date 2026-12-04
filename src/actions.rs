@@ -56,7 +56,7 @@ use crate::clip_images::{self, Index, Part};
 use crate::hotkey_rules::{self, Action, LocalTime};
 use crate::remap_logic::Hotkey;
 use crate::config::Snippet;
-use crate::{clip_image_store, clip_store, config, history_window, snippet_window, ime_indicator, keyboard, macros, ocr, remap_logic, sendinput, text_transform};
+use crate::{clip_image_store, clip_store, config, history_window, snippet_window, ime_indicator, keyboard, macro_exec, ocr, remap_logic, sendinput, text_transform};
 
 /// クリップボードの文字（`CF_UNICODETEXT`）。
 const CF_UNICODETEXT: u32 = 13;
@@ -162,7 +162,28 @@ struct Request {
     action: Action,
     /// 押されたままの修飾キー（割り当てたキーの組み合わせ）。
     held: Hotkey,
+    /// 実行の前に Backspace で消す文字の数（文字の置き換えで、打った略語を消す）。
+    erase: usize,
+    /// 実行のあとで打ち直すキー（文字の置き換えで、握りつぶした区切りのキー）。
+    resend: Option<Hotkey>,
+    /// マクロの「テスト実行」（少し待ってから始める）。
+    test: bool,
 }
+
+impl Request {
+    fn new(action: Action, held: Hotkey) -> Request {
+        Request {
+            action,
+            held,
+            erase: 0,
+            resend: None,
+            test: false,
+        }
+    }
+}
+
+/// 文字の置き換えで、一度に消す文字の数の上限（誤って大量に消さないように）。
+const MAX_ERASE: usize = 256;
 
 /// 実行を待っている依頼。フックが積み、実行スレッドが取り出す。
 static QUEUE: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
@@ -273,23 +294,54 @@ pub fn start() -> Worker {
 /// マクロを試しに実行する（キー割り当て画面の「テスト実行」から呼ぶ。すぐに戻る）。
 /// 画面を閉じて入力先を選ぶ時間を取るため、少し待ってから始め、始まる前にお知らせを出す。
 #[allow(dead_code)] // キー割り当て画面から使う
-pub fn run_macro_test(_steps: Vec<crate::macros::Step>) {}
+pub fn run_macro_test(steps: Vec<crate::macros::Step>) {
+    if WORKER_WINDOW.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    ime_indicator::notify("2秒後");
+    enqueue(Request {
+        test: true,
+        ..Request::new(Action::Macro(steps), Hotkey::NONE)
+    });
+}
 
 /// 実行中のマクロを止める（`Esc` を押したとき、キーボードフックから呼ぶ。すぐに戻る）。
+/// 印を付けるだけで、待つことはない。
 #[allow(dead_code)] // キーボードフックから使う
-pub fn cancel_macro() {}
+pub fn cancel_macro() {
+    macro_exec::cancel();
+}
 
 /// マクロを実行している最中か（キーボードフックが、`Esc` で止める対象かを知るために使う）。
+/// テスト実行の、始まるまでの待ち時間も含む。
 #[allow(dead_code)] // キーボードフックから使う
 pub fn macro_running() -> bool {
-    false
+    macro_exec::is_running()
 }
 
 /// 文字の置き換え（`Typed:` のきっかけ）の動作の実行を依頼する。打った略語を `erase` 文字ぶん
 /// Backspace で消してから `action` を実行し、`resend` があれば（区切りのキーを握りつぶしていた
 /// ときに）最後にそのキーを打ち直す。キーボードフックから呼ぶ。すぐに戻る。
 #[allow(dead_code)] // キーボードフックから使う
-pub fn dispatch_typed(_action: Action, _erase: usize, _resend: Option<Hotkey>) {}
+pub fn dispatch_typed(action: Action, erase: usize, resend: Option<Hotkey>) {
+    if WORKER_WINDOW.load(Ordering::SeqCst) == 0 || history_window::is_open() {
+        return;
+    }
+    enqueue(Request {
+        erase,
+        resend,
+        ..Request::new(action, Hotkey::NONE)
+    });
+}
+
+/// 依頼を積み、実行スレッドを起こす。
+fn enqueue(request: Request) {
+    QUEUE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push_back(request);
+    post_to_worker(WM_APP_REQUEST);
+}
 
 /// 動作の実行を依頼する（キーボードフックから呼ぶ。すぐに戻る）。
 pub fn dispatch(action: Action, held: Hotkey) {
@@ -309,7 +361,7 @@ pub fn dispatch(action: Action, held: Hotkey) {
         QUEUE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .push_back(Request { action, held });
+        .push_back(Request::new(action, held));
     }
     unsafe {
         let _ = PostMessageW(
@@ -778,7 +830,37 @@ unsafe fn run_queued_requests() {
 }
 
 unsafe fn execute(request: Request) {
-    let Request { action, held } = request;
+    let Request {
+        action,
+        held,
+        erase,
+        resend,
+        test,
+    } = request;
+    if erase > 0 {
+        // 打った略語を消す（まとめて 1 回で送るので、あいだに利用者の入力が混ざらない）。
+        let erase = erase.min(MAX_ERASE);
+        log::debug!("文字の置き換え: {erase} 文字を消します");
+        let backspace = Hotkey {
+            vk: 0x08,
+            ..Hotkey::NONE
+        };
+        sendinput::send_key_sequence(&Hotkey::NONE, &vec![backspace; erase]);
+    }
+    match action {
+        Action::Macro(steps) if test => {
+            log::debug!("キー割り当て: マクロを試しに実行します（{} 手順）", steps.len());
+            macro_exec::run_test(&steps);
+        }
+        action => execute_action(action, held),
+    }
+    if let Some(key) = resend {
+        log::debug!("文字の置き換え: 区切りのキー（{}）を打ち直します", key.format());
+        sendinput::send_key_sequence(&Hotkey::NONE, &[key]);
+    }
+}
+
+unsafe fn execute_action(action: Action, held: Hotkey) {
     match action {
         Action::SendKeys(keys) => {
             log::debug!("キー割り当て: キーを送ります（{}）", hotkey_rules::format_key_sequence(&keys));
@@ -814,23 +896,19 @@ unsafe fn execute(request: Request) {
             toggle_topmost();
         }
         Action::Block => sendinput::suppress_menu(&held),
-        // マクロの実行とキーの置き換えは、別の担当が実装する。
         Action::Macro(steps) => {
-            let list: Vec<String> = steps.iter().map(macros::describe_step).collect();
-            log::debug!(
-                "キー割り当て: マクロ（{} 手順）は未対応のため、何もしません（{}）",
-                steps.len(),
-                list.join("、")
-            );
+            log::debug!("キー割り当て: マクロを実行します（{} 手順）", steps.len());
+            macro_exec::run(&steps, &held);
         }
+        // キーの置き換えは、キーボードフックがその場で行う（ここへは来ないはず）。
         Action::RemapKey { to } => {
-            log::debug!("キー割り当て: キーの置き換え（{}）は未対応のため、何もしません", to.format());
+            log::debug!("キー割り当て: キーの置き換え（{}）はキーボードフックが行うため、ここでは何もしません", to.format());
         }
     }
 }
 
 /// 今の日付・時刻（PC の時刻）。
-unsafe fn local_time() -> LocalTime {
+pub(crate) unsafe fn local_time() -> LocalTime {
     let t = GetLocalTime();
     LocalTime {
         year: t.wYear,
@@ -842,7 +920,7 @@ unsafe fn local_time() -> LocalTime {
 }
 
 /// プログラム・ファイル・URL を開く（エクスプローラーでダブルクリックしたときと同じ）。
-unsafe fn run(target: &str, args: &str) {
+pub(crate) unsafe fn run(target: &str, args: &str) {
     log::info!("キー割り当て: 開きます: {target} {args}");
     let target_w = HSTRING::from(target);
     let args_w = HSTRING::from(args);
@@ -867,7 +945,7 @@ unsafe fn run(target: &str, args: &str) {
 
 /// 書式なしで貼り付ける。クリップボードの文字だけを取り出してクリップボードに入れ直し、
 /// Ctrl+V を送る。
-unsafe fn paste_plain(held: &Hotkey) {
+pub(crate) unsafe fn paste_plain(held: &Hotkey) {
     let Some(text) = read_clipboard_text() else {
         log::debug!("キー割り当て: クリップボードに文字が無いため、書式なし貼り付けをしません");
         sendinput::release_modifiers(held);
@@ -1253,7 +1331,7 @@ unsafe fn paste_image(id: u64) {
 }
 
 /// 名前で選んだ定型文を貼り付ける（キー割り当て「定型文を貼り付け」）。
-unsafe fn paste_snippet(held: &Hotkey, name: &str) {
+pub(crate) unsafe fn paste_snippet(held: &Hotkey, name: &str) {
     let found = crate::snippets::find_by_name(&snippets(), name).cloned();
     let Some(snippet) = found else {
         log::warn!("キー割り当て: 定型文「{name}」が見つかりません");
@@ -1348,7 +1426,7 @@ pub fn show_assignment_list() {
 ///    1 文字ずつ入力する（予約の段階では文字を渡していないので、二重には入らない）。
 ///
 /// 待っている間に利用者が別のものをコピーした場合は、それを消さないよう元に戻さない。
-unsafe fn paste_text(held: &Hotkey, text: &str) {
+pub(crate) unsafe fn paste_text(held: &Hotkey, text: &str) {
     paste_text_with(held, text, || sendinput::send_key_sequence(held, &[ctrl_v()]));
 }
 
@@ -1505,7 +1583,7 @@ unsafe fn offer_image(dib: Vec<u8>) -> Result<(), String> {
 }
 
 /// 前面のウィンドウが、メッセージに応答していないか。
-unsafe fn foreground_is_hung() -> bool {
+pub(crate) unsafe fn foreground_is_hung() -> bool {
     let window = GetForegroundWindow();
     if window.is_invalid() {
         return false;
@@ -1559,7 +1637,7 @@ unsafe fn offer_text(text: &str) -> Result<(), String> {
 ///
 /// 次の依頼の知らせ（WM_APP_REQUEST）はここでは取り出さない（今の動作が終わってから
 /// 順に実行する）。WM_QUIT を取り出してしまった場合は、置き直して元のループに任せる。
-unsafe fn pump_messages_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
+pub(crate) unsafe fn pump_messages_until(timeout: Duration, done: impl Fn() -> bool) -> bool {
     let start = Instant::now();
     let mut msg = MSG::default();
     loop {
