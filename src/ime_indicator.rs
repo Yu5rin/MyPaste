@@ -197,6 +197,17 @@ pub struct Params {
 static KEY_TICK: AtomicU32 = AtomicU32::new(0);
 static CLICK_TICK: AtomicU32 = AtomicU32::new(0);
 
+/// 最後の監視で、前面の入力欄の IME がオンで、英数（半角）以外の入力モードだったか
+/// （監視が 100ms ごとに書き、キーボードフックが読む）。入力モードの表示もアプリごとの
+/// 入力モードも使っていないときや、状態が取れないとき（管理者として動くアプリなど）は偽。
+static JAPANESE_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// IME が日本語などを入力するモード（変換中の文字をフックからは見られない状態）か
+/// （キーボードフックから呼ぶ。文字の入力のきっかけを、このときは見ない）。分からなければ偽。
+pub fn japanese_input_active() -> bool {
+    JAPANESE_INPUT.load(Ordering::Relaxed)
+}
+
 /// 文字のキーを打った（キーボードフックから呼ぶ。小さな印を出すきっかけ）。
 pub fn note_key() {
     KEY_TICK.store(unsafe { GetTickCount() }.max(1), Ordering::Relaxed);
@@ -685,6 +696,10 @@ unsafe fn on_poll() {
         None
     };
     apply_app_mode(app_modes.as_deref(), observed.as_mut());
+    JAPANESE_INPUT.store(
+        observed.as_ref().is_some_and(|o| o.open && o.mode != ImeMode::AlnumHalf),
+        Ordering::Relaxed,
+    );
 
     let to_show = STATE.with(|s| {
         let mut s = s.borrow_mut();

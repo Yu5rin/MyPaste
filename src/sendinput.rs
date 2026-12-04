@@ -159,6 +159,26 @@ pub fn tap_mask() {
     send(&[key(VK_MENU_MASK, false), key(VK_MENU_MASK, true)]);
 }
 
+/// キーを 1 つずつ押す・離す（キーの置き換えに使う）。`events` は（仮想キーコード, 離すなら真）の
+/// 並びで、そのとおりの順に送る。矢印や右の Ctrl などには拡張キーの印を付ける。
+pub fn send_key_events(events: &[(u32, bool)]) {
+    let inputs: Vec<INPUT> = events
+        .iter()
+        .map(|&(vk, up)| key_ex(vk as u16, up, remap_logic::is_extended_key(vk)))
+        .collect();
+    send(&inputs);
+}
+
+/// 修飾キー（Alt・Win）の「離した」を、何も割り当てられていないキーを 1 回打鍵してから送る
+/// （修飾キーだけを押して離したきっかけで、メニューやスタートが開かないように）。
+pub fn release_with_mask(vk: u32) {
+    send(&[
+        key(VK_MENU_MASK, false),
+        key(VK_MENU_MASK, true),
+        key_ex(vk as u16, true, remap_logic::is_extended_key(vk)),
+    ]);
+}
+
 /// 押されたままの修飾キー（`held`）を離すだけ（書式なし貼り付けなどの前に使う）。
 pub fn release_modifiers(held: &Hotkey) {
     send(&release_inputs(held));
