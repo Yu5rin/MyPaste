@@ -68,6 +68,20 @@ pub unsafe fn set_list_items(hwnd: HWND, id: i32, items: &[String], select: Opti
     }
 }
 
+/// リストボックスの `index` 行目の文字だけを書き換え、その行を選ぶ（ほかの行とスクロールの
+/// 位置はそのまま）。
+pub unsafe fn set_list_item(hwnd: HWND, id: i32, index: usize, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LB_DELETESTRING, LB_INSERTSTRING, LB_SETCURSEL,
+    };
+    if let Ok(list) = GetDlgItem(hwnd, id) {
+        let text = wide(text);
+        SendMessageW(list, LB_DELETESTRING, WPARAM(index), LPARAM(0));
+        SendMessageW(list, LB_INSERTSTRING, WPARAM(index), LPARAM(text.as_ptr() as isize));
+        SendMessageW(list, LB_SETCURSEL, WPARAM(index), LPARAM(0));
+    }
+}
+
 /// リストボックスで選ばれている行。選ばれていなければ `None`。
 pub unsafe fn list_index(hwnd: HWND, id: i32) -> Option<usize> {
     use windows::Win32::UI::WindowsAndMessaging::LB_GETCURSEL;

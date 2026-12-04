@@ -56,6 +56,7 @@ mod ime_indicator;
 mod ime_logic;
 mod keyboard;
 mod macro_exec;
+mod macro_window;
 mod macros;
 mod mouse_input;
 mod ocr;
