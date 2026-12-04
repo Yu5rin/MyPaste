@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::clip_history;
 use crate::config::{self, HotkeyRuleSetting};
-use crate::hotkey_rules::{self, ActionKind, Field, Rule, ACTIONS};
+use crate::hotkey_rules::{self, ActionKind, Field, Rule, Trigger, ACTIONS};
 use crate::remap_logic::{self, Hotkey, KEYS};
 use crate::text_transform::{self, TRANSFORMS};
 use crate::ui::{
@@ -144,6 +144,12 @@ struct Context {
     shown: Option<usize>,
     /// 右側に割り当てを出したときの、欄の中身の控え（書き換えられたかを比べる）。
     baseline: String,
+    /// 右側に出した割り当てそのもの。この画面で編集しない欄（名前・メモ・除くアプリ・
+    /// マクロの手順、この画面で表せないきっかけ）は、ここから引き継いで保存する。
+    base: HotkeyRuleSetting,
+    /// 右側に割り当てを出したときの、キーの欄（修飾キーとキー）の控え。変えていなければ、
+    /// きっかけは `base` のまま保存する（左右の指定やマウスなどを失わないため）。
+    base_key: String,
 }
 
 thread_local! {
@@ -189,6 +195,8 @@ unsafe fn thread_main(
             loaded: rules.clone(),
             shown: (!rules.is_empty()).then_some(0),
             baseline: String::new(),
+            base: new_rule(),
+            base_key: String::new(),
             rules,
             font,
             dirty: false,
@@ -246,7 +254,12 @@ unsafe fn refresh_list(hwnd: HWND, select: Option<usize>) {
 /// 割り当てを右側の欄に入れる。
 unsafe fn load_editor(hwnd: HWND, rule: &HotkeyRuleSetting) {
     set_checked(hwnd, ID_ENABLED, rule.enabled);
-    let hotkey = Hotkey::parse(&rule.hotkey).ok();
+    // この画面で表せるのは、キーの組み合わせ（左右は問わない）だけ。マウスのきっかけは
+    // 修飾キーだけを出す。ほかのきっかけは、キーの欄を変えなければそのまま保存する。
+    let hotkey = match Trigger::parse(&rule.hotkey) {
+        Ok(Trigger::Key { hotkey, .. } | Trigger::Mouse { hotkey, .. }) => Some(hotkey),
+        _ => None,
+    };
     set_checked(hwnd, ID_CTRL, hotkey.is_some_and(|h| h.ctrl));
     set_checked(hwnd, ID_SHIFT, hotkey.is_some_and(|h| h.shift));
     set_checked(hwnd, ID_ALT, hotkey.is_some_and(|h| h.alt));
@@ -275,7 +288,24 @@ unsafe fn load_editor(hwnd: HWND, rule: &HotkeyRuleSetting) {
     set_combo_index(hwnd, ID_SCOPE, usize::from(!apps.is_empty()));
     set_text(hwnd, ID_APPS, &remap_logic::apps_to_line(&apps));
     update_fields(hwnd);
+    let key = key_snapshot(hwnd);
+    CONTEXT.with(|c| {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            ctx.base = rule.clone();
+            ctx.base_key = key;
+        }
+    });
     mark_editor_clean(hwnd);
+}
+
+/// キーの欄（修飾キーとキー）の中身を、比べられる 1 つの文字にする。
+unsafe fn key_snapshot(hwnd: HWND) -> String {
+    let mut parts: Vec<String> = [ID_CTRL, ID_SHIFT, ID_ALT, ID_WIN]
+        .iter()
+        .map(|id| u8::from(is_checked(hwnd, *id)).to_string())
+        .collect();
+    parts.push(combo_index(hwnd, ID_KEY).map_or(String::new(), |i| i.to_string()));
+    parts.join("\u{1f}")
 }
 
 /// 右側の欄の中身を、比べられる 1 つの文字にする（検証はしない）。
@@ -355,9 +385,22 @@ unsafe fn read_editor(hwnd: HWND) -> Result<HotkeyRuleSetting, (i32, String)> {
     } else {
         Vec::new()
     };
+    // この画面で編集しない欄（名前・メモ・除くアプリ・手順）は、出した割り当てから引き継ぐ。
+    // キーの欄を変えていなければ、きっかけ（左右の指定やマウスなど）もそのまま使う。
+    let (base, base_key) = CONTEXT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|ctx| (ctx.base.clone(), ctx.base_key.clone()))
+            .unwrap_or_else(|| (new_rule(), String::new()))
+    });
+    let trigger = if key_snapshot(hwnd) == base_key {
+        Trigger::parse(&base.hotkey).map_or_else(|_| base.hotkey.clone(), |t| t.format())
+    } else {
+        hotkey.format()
+    };
     let setting = HotkeyRuleSetting {
         enabled: is_checked(hwnd, ID_ENABLED),
-        hotkey: hotkey.format(),
+        hotkey: trigger,
         action: info.key.to_string(),
         // 改行は \n にそろえて保存する。内容を使わない動作では空にする。
         value: if info.uses_transforms {
@@ -385,11 +428,13 @@ unsafe fn read_editor(hwnd: HWND) -> Result<HotkeyRuleSetting, (i32, String)> {
         } else {
             "paste".to_string()
         },
+        ..base
     };
     if let Err(e) = Rule::from_setting(&setting) {
         let id = match e.field {
             Field::Hotkey => ID_KEY,
-            Field::Action => ID_ACTION,
+            // 名前と手順はこの画面に欄が無いので、動作の欄を指す。
+            Field::Action | Field::Steps | Field::Name => ID_ACTION,
             Field::Value if info.uses_transforms => ID_TRANSFORM_FIRST,
             Field::Value => ID_VALUE,
         };

@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::clip_history::{DoubleTap, Modifier};
-use crate::hotkey_rules::{Action, Rule};
+use crate::hotkey_rules::{Action, Rule, Trigger};
 use crate::remap_logic::Hotkey;
 use crate::{actions, excel_check, sendinput};
 
@@ -223,9 +223,15 @@ fn find_rule(vk: u32) -> Option<(Action, Hotkey)> {
         Err(poisoned) => poisoned.into_inner(),
     };
     // まずキー本体だけで絞る（ほとんどのキーはここで外れ、余計な問い合わせをしない）。
+    // ここで扱うのはキーの組み合わせのきっかけだけ（修飾キーの左右はまだ見ない）。
+    // 修飾キーだけ・マウス・2 回押し・文字の入力のきっかけと、キーの置き換えは、
+    // 監視を別の担当が実装する。それまでは捕まえずに通す。
     let mut candidates = rules
         .iter()
-        .filter(|r| r.hotkey.vk == vk && modifiers_match(&r.hotkey))
+        .filter(|r| {
+            matches!(r.trigger, Trigger::Key { hotkey, .. } if hotkey.vk == vk && modifiers_match(&hotkey))
+                && !matches!(r.action, Action::RemapKey { .. })
+        })
         .peekable();
     candidates.peek()?;
     // アプリを限った割り当てがあるときだけ、前面のプロセス名を調べる（1 回だけ）。
@@ -237,7 +243,7 @@ fn find_rule(vk: u32) -> Option<(Action, Hotkey)> {
                 continue;
             }
         }
-        return Some((rule.action.clone(), rule.hotkey));
+        return Some((rule.action.clone(), rule.hotkey()));
     }
     None
 }

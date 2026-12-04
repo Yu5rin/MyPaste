@@ -56,7 +56,7 @@ use crate::clip_images::{self, Index, Part};
 use crate::hotkey_rules::{self, Action, LocalTime};
 use crate::remap_logic::Hotkey;
 use crate::config::Snippet;
-use crate::{clip_image_store, clip_store, config, history_window, snippet_window, ime_indicator, keyboard, ocr, remap_logic, sendinput, text_transform};
+use crate::{clip_image_store, clip_store, config, history_window, snippet_window, ime_indicator, keyboard, macros, ocr, remap_logic, sendinput, text_transform};
 
 /// クリップボードの文字（`CF_UNICODETEXT`）。
 const CF_UNICODETEXT: u32 = 13;
@@ -791,6 +791,18 @@ unsafe fn execute(request: Request) {
             toggle_topmost();
         }
         Action::Block => sendinput::suppress_menu(&held),
+        // マクロの実行とキーの置き換えは、別の担当が実装する。
+        Action::Macro(steps) => {
+            let list: Vec<String> = steps.iter().map(macros::describe_step).collect();
+            log::debug!(
+                "キー割り当て: マクロ（{} 手順）は未対応のため、何もしません（{}）",
+                steps.len(),
+                list.join("、")
+            );
+        }
+        Action::RemapKey { to } => {
+            log::debug!("キー割り当て: キーの置き換え（{}）は未対応のため、何もしません", to.format());
+        }
     }
 }
 
