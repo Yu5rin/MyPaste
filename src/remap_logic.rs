@@ -44,28 +44,141 @@ pub const KEYS: &[(&str, u32)] = &[
     ("Delete", 0x2E), ("Insert", 0x2D), ("Home", 0x24), ("End", 0x23),
     ("PageUp", 0x21), ("PageDown", 0x22),
     ("Left", 0x25), ("Up", 0x26), ("Right", 0x27), ("Down", 0x28),
+    // 日本語キーボードのキー
+    ("NonConvert", 0x1D), ("Convert", 0x1C), ("Kanji", 0x19), ("Hiragana", 0xF2), ("Eisu", 0xF0),
+    // ロックや特別なキー
+    ("CapsLock", 0x14), ("PrintScreen", 0x2C), ("Pause", 0x13), ("ScrollLock", 0x91),
+    ("NumLock", 0x90), ("Apps", 0x5D),
+    // テンキー
+    ("Numpad0", 0x60), ("Numpad1", 0x61), ("Numpad2", 0x62), ("Numpad3", 0x63), ("Numpad4", 0x64),
+    ("Numpad5", 0x65), ("Numpad6", 0x66), ("Numpad7", 0x67), ("Numpad8", 0x68), ("Numpad9", 0x69),
+    ("NumpadMultiply", 0x6A), ("NumpadAdd", 0x6B), ("NumpadSubtract", 0x6D),
+    ("NumpadDecimal", 0x6E), ("NumpadDivide", 0x6F),
+    // 記号のキー（名前は英語配列の刻印による。日本語配列では刻印が違うものがある）
+    ("Semicolon", 0xBA), ("Equals", 0xBB), ("Comma", 0xBC), ("Minus", 0xBD), ("Period", 0xBE),
+    ("Slash", 0xBF), ("Backquote", 0xC0), ("LBracket", 0xDB), ("Backslash", 0xDC),
+    ("RBracket", 0xDD), ("Quote", 0xDE), ("Underscore", 0xE2),
+    // 音量・メディア・ブラウザーのキー
+    ("VolumeMute", 0xAD), ("VolumeDown", 0xAE), ("VolumeUp", 0xAF),
+    ("MediaNext", 0xB0), ("MediaPrev", 0xB1), ("MediaStop", 0xB2), ("MediaPlayPause", 0xB3),
+    ("BrowserBack", 0xA6), ("BrowserForward", 0xA7), ("BrowserRefresh", 0xA8), ("BrowserHome", 0xAC),
 ];
 
 /// キーの別名（よく使われる書き方。表示は [`KEYS`] の名前に直す）。
 const KEY_ALIASES: &[(&str, u32)] = &[
     ("Escape", 0x1B), ("Return", 0x0D), ("Del", 0x2E), ("Ins", 0x2D),
     ("PgUp", 0x21), ("PgDn", 0x22), ("BS", 0x08),
+    ("Muhenkan", 0x1D), ("Henkan", 0x1C), ("HankakuZenkaku", 0x19), ("ZenkakuHankaku", 0x19),
+    ("Kana", 0xF2), ("KatakanaHiragana", 0xF2), ("Alphanumeric", 0xF0),
+    ("Caps", 0x14), ("PrtSc", 0x2C), ("PrintScr", 0x2C), ("Break", 0x13), ("ScrLk", 0x91),
+    ("Menu", 0x5D), ("Application", 0x5D), ("AppsKey", 0x5D),
+    ("NumpadMult", 0x6A), ("NumpadPlus", 0x6B), ("NumpadMinus", 0x6D), ("NumpadSub", 0x6D),
+    ("NumpadDot", 0x6E), ("NumpadDiv", 0x6F),
+    (";", 0xBA), ("Plus", 0xBB), ("=", 0xBB), ("-", 0xBD), (".", 0xBE), ("/", 0xBF),
+    ("`", 0xC0), ("[", 0xDB), ("\\", 0xDC), ("]", 0xDD), ("'", 0xDE), ("Oem102", 0xE2),
+    ("Mute", 0xAD), ("MediaPrevious", 0xB1), ("PlayPause", 0xB3),
+];
+
+/// 修飾キーそのもの（表示名, 仮想キーコード）。キーを送るとき（例 `"Ctrl"` を 1 回押す）や、
+/// キーの置き換え先・修飾キーだけのきっかけに使う。[`KEYS`] と違い、値貼り付けなどの
+/// 起動するキーには使えない（[`Hotkey::validate_trigger`] で断る）。
+///
+/// `Ctrl`・`Shift`・`Alt` は左右どちらでもよいことを表す仮想キーコード。Win には左右を問わない
+/// 仮想キーコードが無いので、`Win` と書いたときは左の Win（`LWin`）として読む。
+pub const MODIFIER_KEYS: &[(&str, u32)] = &[
+    ("Ctrl", 0x11), ("Shift", 0x10), ("Alt", 0x12),
+    ("LCtrl", 0xA2), ("RCtrl", 0xA3), ("LShift", 0xA0), ("RShift", 0xA1),
+    ("LAlt", 0xA4), ("RAlt", 0xA5), ("LWin", 0x5B), ("RWin", 0x5C),
+];
+
+/// 修飾キーの別名。
+const MODIFIER_ALIASES: &[(&str, u32)] = &[
+    ("Control", 0x11), ("LControl", 0xA2), ("RControl", 0xA3), ("Win", 0x5B), ("Windows", 0x5B),
 ];
 
 /// 送るときに「拡張キー」の印（`KEYEVENTF_EXTENDEDKEY`）が要るキーか。
 /// 矢印や Home などは、印が無いとテンキー側のキーとして扱われることがある。
+/// 右の Ctrl・Alt、Win、アプリケーションキー、テンキーの `/`、PrintScreen、NumLock、
+/// 音量・メディア・ブラウザーのキーも、拡張キーとして送る。
 pub fn is_extended_key(vk: u32) -> bool {
-    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E)
+    matches!(
+        vk,
+        0x21..=0x28 | 0x2C | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5 | 0xA6..=0xB7
+    )
 }
 
-/// 仮想キーコードからキーの表示名を引く。
+/// 仮想キーコードからキーの表示名を引く（[`KEYS`] のキーだけ。修飾キーは `None`）。
 pub fn key_name(vk: u32) -> Option<&'static str> {
     KEYS.iter().find(|(_, v)| *v == vk).map(|(n, _)| *n)
+}
+
+/// 修飾キーの仮想キーコードから表示名を引く（例 `0xA3` → `"RCtrl"`）。
+pub fn modifier_name(vk: u32) -> Option<&'static str> {
+    MODIFIER_KEYS.iter().find(|(_, v)| *v == vk).map(|(n, _)| *n)
+}
+
+/// 修飾キー（左右どちらでもよいものを含む）の仮想キーコードか。
+pub fn is_modifier_vk(vk: u32) -> bool {
+    modifier_name(vk).is_some()
+}
+
+/// キーの名前（[`KEYS`] とその別名）から仮想キーコードを引く。大文字小文字は区別しない。
+/// 修飾キーの名前は含まない（[`find_modifier`]）。
+pub fn find_key(name: &str) -> Option<u32> {
+    let name = name.trim();
+    KEYS.iter()
+        .chain(KEY_ALIASES)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, vk)| *vk)
+}
+
+/// 修飾キーの名前（[`MODIFIER_KEYS`] とその別名）から仮想キーコードを引く。大文字小文字は区別しない。
+pub fn find_modifier(name: &str) -> Option<u32> {
+    let name = name.trim();
+    MODIFIER_KEYS
+        .iter()
+        .chain(MODIFIER_ALIASES)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, vk)| *vk)
+}
+
+/// 知らないキーの名前を書いたときの説明。
+pub fn unknown_key_message(name: &str) -> String {
+    format!(
+        "キー「{name}」には対応していません（A〜Z、0〜9、F1〜F24、Space、Enter、Tab、Esc、\
+         Backspace、Delete、Insert、Home、End、PageUp、PageDown、Left、Up、Right、Down、\
+         NonConvert（無変換）、Convert（変換）、Numpad0〜Numpad9、VolumeUp など）"
+    )
+}
+
+/// 同じキーなのに、状態によって違う仮想キーコードが来るものを 1 つにそろえる。
+///
+/// 日本語キーボードの「半角/全角」は、押すたびに `0xF3` と `0xF4` が入れ替わって届くことが
+/// あるので、どちらも `Kanji`（`0x19`）として扱う。キーボードフックで押されたキーを
+/// きっかけと比べる前に通す。
+pub fn canonical_vk(vk: u32) -> u32 {
+    match vk {
+        0xF3 | 0xF4 => 0x19,
+        other => other,
+    }
 }
 
 /// ファンクションキー（F1〜F24）か。
 fn is_function_key(vk: u32) -> bool {
     (0x70..=0x87).contains(&vk)
+}
+
+/// 修飾キーを組み合わせなくても、起動するキーに使えるキーか。
+///
+/// ファンクションキー、日本語キーボードのキー（無変換・変換など）、CapsLock・PrintScreen・
+/// Pause などの特別なキー、テンキー、音量・メディア・ブラウザーのキー。文字・数字・記号や
+/// Enter・矢印などは、単独で奪うと普段の入力ができなくなるので含めない。
+pub fn may_stand_alone(vk: u32) -> bool {
+    is_function_key(vk)
+        || matches!(
+            vk,
+            0x13 | 0x14 | 0x19 | 0x1C | 0x1D | 0x2C | 0x5D | 0x60..=0x6F | 0x90 | 0x91 | 0xA6..=0xB7 | 0xF0 | 0xF2
+        )
 }
 
 impl Default for Hotkey {
@@ -106,17 +219,11 @@ impl Hotkey {
                 other => return Err(format!("修飾キー「{other}」には対応していません")),
             }
         }
-        hotkey.vk = KEYS
-            .iter()
-            .chain(KEY_ALIASES)
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .map(|(_, vk)| *vk)
-            .ok_or_else(|| {
-                format!(
-                    "キー「{key}」には対応していません（A〜Z、0〜9、F1〜F24、Space、Enter、Tab、Esc、\
-                     Backspace、Delete、Insert、Home、End、PageUp、PageDown、Left、Up、Right、Down）"
-                )
-            })?;
+        // 最後には修飾キーそのもの（例 `"Ctrl"`、`"Alt+LShift"`）も書ける（キーを送るときや
+        // 置き換え先に使う）。起動するキーとしては [`Hotkey::validate_trigger`] で断る。
+        hotkey.vk = find_key(key)
+            .or_else(|| find_modifier(key))
+            .ok_or_else(|| unknown_key_message(key))?;
         Ok(hotkey)
     }
 
@@ -135,22 +242,37 @@ impl Hotkey {
         if self.win {
             text.push_str("Win+");
         }
-        text.push_str(key_name(self.vk).unwrap_or("?"));
+        text.push_str(key_name(self.vk).or_else(|| modifier_name(self.vk)).unwrap_or("?"));
         text
+    }
+
+    /// 修飾キーもキー本体も無い組み合わせ（キーではないきっかけで使う）。
+    pub const NONE: Hotkey = Hotkey {
+        ctrl: false,
+        shift: false,
+        alt: false,
+        win: false,
+        vk: 0,
+    };
+
+    /// 修飾キー（Ctrl・Shift・Alt・Win）のどれかを含むか。
+    pub fn has_modifiers(&self) -> bool {
+        self.ctrl || self.shift || self.alt || self.win
     }
 
     /// 起動するキーとして使ってよい組み合わせかを確かめる（キー割り当てにも使う）。
     ///
-    /// - ファンクションキー以外は Ctrl・Alt・Win のどれかとの組み合わせが必要
+    /// - 文字・数字・記号や Enter・矢印などは Ctrl・Alt・Win のどれかとの組み合わせが必要
     ///   （単独や Shift だけでは、普通の文字入力や Enter などを奪ってしまう）。
-    /// - ファンクションキーは単独でもよい。
+    /// - ファンクションキーや無変換・変換、テンキーなど（[`may_stand_alone`]）は単独でもよい。
+    /// - 修飾キーそのもの（`"Ctrl"` など）は使えない。
     pub fn validate_trigger(&self) -> Result<(), String> {
         if key_name(self.vk).is_none() {
             return Err("キーが選ばれていません".into());
         }
-        if !is_function_key(self.vk) && !self.ctrl && !self.alt && !self.win {
+        if !may_stand_alone(self.vk) && !self.ctrl && !self.alt && !self.win {
             return Err(
-                "F1〜F24 以外のキーには Ctrl・Alt・Win のどれかを組み合わせてください（単独や Shift だけでは、普段の文字入力ができなくなります）"
+                "文字・数字・記号や Enter・矢印などのキーには Ctrl・Alt・Win のどれかを組み合わせてください（単独や Shift だけでは、普段の文字入力ができなくなります。F1〜F24 や無変換・変換などは単独で使えます）"
                     .into(),
             );
         }
@@ -391,7 +513,7 @@ mod tests {
         assert!(Hotkey::parse("").is_err());
         assert!(Hotkey::parse("Ctrl+").is_err());
         assert!(Hotkey::parse("Super+B").is_err());
-        assert!(Hotkey::parse("Ctrl+NumLock").is_err());
+        assert!(Hotkey::parse("Ctrl+NoSuchKey").is_err());
         assert!(Hotkey::parse("Ctrl++B").is_err());
     }
 
@@ -469,6 +591,90 @@ mod tests {
     fn every_key_name_parses_to_its_code() {
         for (name, vk) in KEYS {
             assert_eq!(Hotkey::parse(&format!("Ctrl+{name}")).unwrap().vk, *vk);
+        }
+    }
+
+    #[test]
+    fn new_keys_parse_and_format() {
+        for (text, vk) in [
+            ("NonConvert", 0x1D),
+            ("muhenkan", 0x1D),
+            ("Convert", 0x1C),
+            ("Kanji", 0x19),
+            ("hankakuzenkaku", 0x19),
+            ("Hiragana", 0xF2),
+            ("Eisu", 0xF0),
+            ("capslock", 0x14),
+            ("PrtSc", 0x2C),
+            ("Pause", 0x13),
+            ("ScrollLock", 0x91),
+            ("NumLock", 0x90),
+            ("Menu", 0x5D),
+            ("Numpad0", 0x60),
+            ("Numpad9", 0x69),
+            ("NumpadDivide", 0x6F),
+            ("Semicolon", 0xBA),
+            ("=", 0xBB),
+            ("Plus", 0xBB),
+            ("-", 0xBD),
+            ("Underscore", 0xE2),
+            ("VolumeUp", 0xAF),
+            ("MediaPlayPause", 0xB3),
+            ("BrowserBack", 0xA6),
+        ] {
+            assert_eq!(Hotkey::parse(text).unwrap().vk, vk, "{text}");
+            assert_eq!(find_key(text), Some(vk), "{text}");
+        }
+        assert_eq!(Hotkey::parse("ctrl+numpadadd").unwrap().format(), "Ctrl+NumpadAdd");
+        assert_eq!(Hotkey::parse("Alt+;").unwrap().format(), "Alt+Semicolon");
+        // 名前も仮想キーコードも重ならない
+        for (i, (a, va)) in KEYS.iter().enumerate() {
+            for (b, vb) in &KEYS[i + 1..] {
+                assert!(!a.eq_ignore_ascii_case(b));
+                assert_ne!(va, vb, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn modifier_keys_as_key() {
+        let h = Hotkey::parse("Ctrl").unwrap();
+        assert_eq!(h, hk(false, false, false, 0x11));
+        assert_eq!(h.format(), "Ctrl");
+        assert_eq!(Hotkey::parse("alt+rshift").unwrap().format(), "Alt+RShift");
+        assert_eq!(Hotkey::parse("Win").unwrap().format(), "LWin");
+        // 起動するキーには使えない
+        assert!(h.validate_trigger().is_err());
+        assert!(is_modifier_vk(0xA3) && !is_modifier_vk(0x41));
+        assert_eq!(find_modifier("rcontrol"), Some(0xA3));
+        assert_eq!(find_key("Ctrl"), None);
+        assert!(!Hotkey::NONE.has_modifiers());
+        assert!(Hotkey::parse("Shift+A").unwrap().has_modifiers());
+    }
+
+    #[test]
+    fn stand_alone_keys() {
+        for name in [
+            "NonConvert", "Convert", "Kanji", "Pause", "PrintScreen", "CapsLock", "F1", "F24",
+            "VolumeUp", "Numpad5", "Apps",
+        ] {
+            assert!(Hotkey::parse(name).unwrap().validate_trigger().is_ok(), "{name}");
+        }
+        for name in ["A", "1", "Space", "Enter", "Left", "Semicolon", "Shift+Comma", "Esc"] {
+            assert!(Hotkey::parse(name).unwrap().validate_trigger().is_err(), "{name}");
+        }
+        assert_eq!(canonical_vk(0xF3), 0x19);
+        assert_eq!(canonical_vk(0xF4), 0x19);
+        assert_eq!(canonical_vk(0x41), 0x41);
+    }
+
+    #[test]
+    fn extended_keys() {
+        for vk in [0x5D, 0x6F, 0x2C, 0x90, 0xA3, 0xA5, 0x5B, 0xAF, 0xA6] {
+            assert!(is_extended_key(vk), "{vk:#x}");
+        }
+        for vk in [0x13, 0x14, 0x60, 0x6A, 0xA2, 0xA4, 0x1D, 0xBA] {
+            assert!(!is_extended_key(vk), "{vk:#x}");
         }
     }
 
