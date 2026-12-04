@@ -66,12 +66,18 @@ Rust 製・単体 EXE（ポータブル）・管理者権限不要で動作し�
 ```
 src/
  ├ main.rs          // エントリーポイント・スレッド構成・メインループ
- ├ keyboard.rs      // 低レベルキーボードフック（WH_KEYBOARD_LL）
+ ├ keyboard.rs      // 低レベルキーボード・マウスフック（WH_KEYBOARD_LL / WH_MOUSE_LL）
+ ├ trigger_logic.rs // きっかけの判断の部品（Win32 非依存）
+ ├ typed_buffer.rs  // 文字の入力（略語の展開）のための記録（Win32 非依存）
  ├ sendinput.rs     // Ctrl+Shift+V 送出（SendInput）
  ├ excel_check.rs   // 対象アプリの判定（フォアグラウンドプロセス名）
  ├ remap_logic.rs   // キーの組み合わせ・対象アプリの解析と検証（Win32 非依存）
  ├ settings_window.rs // 設定画面（Win32 標準コントロール）
  ├ hotkey_window.rs // キー割り当て画面
+ ├ macro_window.rs  // マクロの手順の編集画面
+ ├ macros.rs        // マクロの手順の解釈・検証（Win32 非依存）
+ ├ macro_exec.rs    // マクロの実行
+ ├ mouse_input.rs   // マウス操作の送出（SendInput）
  ├ hotkey_rules.rs  // キー割り当ての解釈と検証（Win32 非依存）
  ├ actions.rs       // キー割り当ての動作の実行
  ├ text_transform.rs // 「文字を整えて貼り付け」の整え方（Win32 非依存）
