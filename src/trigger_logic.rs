@@ -5,7 +5,8 @@
 //! - [`AloneTracker`] … 修飾キーだけを押して離したか。
 //! - [`RemapTracker`] と [`remap_events`] … キーの置き換えで、押したものを確実に離すための覚え。
 //! - [`CaptureMachine`] … キー割り当て画面の入力待ち受け（押された操作から、きっかけを決める）。
-//! - [`KeySet`] … 押下を握りつぶしたキーの「離した」も握りつぶすための覚え。
+//! - [`KeySet`] と [`SwallowedKeys`] … 押下を握りつぶしたキーの、繰り返しと「離した」も握りつぶすための覚え。
+//! - [`WheelAccumulator`] … ホイールを回した量を足して、1 段ごとに数える。
 //!
 //! Win32 API に触れないので、Linux 上でもテストを実行して確かめられる。
 //! 時刻はすべてミリ秒（Windows の `GetTickCount` やフックの時刻。一周するので差で比べる）。
@@ -293,6 +294,11 @@ impl AloneTracker {
 
     /// キーが押された・離された。`others_down` は、このキーのほかに修飾キーが押されているか
     /// （押したときだけ使う）。修飾キーが単独で押されて離されたら、その仮想キーコードを返す。
+    ///
+    /// ほかの修飾キーが押されているかは `others_down` だけで決める。押している修飾キーの覚え
+    /// （`held`）は繰り返しを見分けるためだけに使う。「離した」がフックに届かなかった（記録の最中や、
+    /// 管理者として動くアプリの上で離した）ときに、残った覚えで単独のきっかけが効かなくならない
+    /// よう、ほかに押されていないときは、ほかの修飾キーの覚えを捨てる。
     pub fn on_key(&mut self, vk: u32, down: bool, others_down: bool) -> Option<u32> {
         let slot = modifier_slot(vk);
         if slot == 0 {
@@ -304,14 +310,18 @@ impl AloneTracker {
         if down {
             if self.held & slot != 0 {
                 // 押しっぱなしの繰り返し。
+                if !others_down {
+                    self.held = slot;
+                }
                 return None;
             }
-            self.held |= slot;
-            self.pending = if others_down || self.held != slot {
-                None
+            if others_down {
+                self.held |= slot;
+                self.pending = None;
             } else {
-                Some(vk)
-            };
+                self.held = slot;
+                self.pending = Some(vk);
+            }
             return None;
         }
         self.held &= !slot;
@@ -435,13 +445,79 @@ impl KeySet {
         self.0[vk / 64] |= 1 << (vk % 64);
     }
 
+    /// 含んでいるか。
+    pub fn contains(&self, vk: u32) -> bool {
+        let vk = (vk & 0xFF) as usize;
+        self.0[vk / 64] & (1u64 << (vk % 64)) != 0
+    }
+
     /// 含んでいれば取り除いて真を返す。
     pub fn take(&mut self, vk: u32) -> bool {
+        let had = self.contains(vk);
         let vk = (vk & 0xFF) as usize;
-        let bit = 1u64 << (vk % 64);
-        let had = self.0[vk / 64] & bit != 0;
-        self.0[vk / 64] &= !bit;
+        self.0[vk / 64] &= !(1u64 << (vk % 64));
         had
+    }
+}
+
+/// 押しても「離した」が届かないキー（日本語配列の英数・カタカナ・ひらがな・半角/全角・ローマ字など。
+/// `0xF0`〜`0xF6`）。押下を握りつぶしても、対応する「離した」を待ってはいけない。
+pub fn no_key_up(vk: u32) -> bool {
+    matches!(vk, 0xF0..=0xF6)
+}
+
+/// 握りつぶしたキーの押下が、離されたのを見逃した（管理者として動くアプリの上で離したなど）と
+/// みなすまでの時間。押しっぱなしの間はオートリピートが届き続ける。
+pub const SWALLOW_STALE_MS: u32 = 1500;
+
+/// 押下を握りつぶしたキー。離すまでの押しっぱなしの繰り返しと、「離した」も握りつぶす
+/// （繰り返しを通すと、アプリからは押されたままに見える。特に修飾キーは、押されたままになる）。
+#[derive(Debug, Clone)]
+pub struct SwallowedKeys {
+    keys: KeySet,
+    /// キーごとの、最後に届いた時刻。
+    times: [u32; 256],
+}
+
+impl Default for SwallowedKeys {
+    fn default() -> Self {
+        SwallowedKeys {
+            keys: KeySet::default(),
+            times: [0; 256],
+        }
+    }
+}
+
+impl SwallowedKeys {
+    /// 押下を握りつぶした（`time` はその時刻）。「離した」が届かないキー（[`no_key_up`]）は覚えない
+    /// （覚えると、次に押したときに繰り返しとみなしてしまう）。
+    pub fn insert(&mut self, vk: u32, time: u32) {
+        if no_key_up(vk) {
+            return;
+        }
+        self.keys.insert(vk);
+        self.times[(vk & 0xFF) as usize] = time;
+    }
+
+    /// 押された。握りつぶしたキーの押しっぱなしの繰り返しなら、真を返す（時刻を更新する）。
+    /// 最後に届いてから [`SWALLOW_STALE_MS`] を過ぎていたら、離したのを見逃したとみなして忘れる
+    /// （偽を返す）。
+    pub fn repeat(&mut self, vk: u32, time: u32) -> bool {
+        if !self.keys.contains(vk) {
+            return false;
+        }
+        let slot = &mut self.times[(vk & 0xFF) as usize];
+        if time.wrapping_sub(*slot) > SWALLOW_STALE_MS {
+            self.keys.take(vk);
+            return false;
+        }
+        *slot = time;
+        true
+    }
+
+    /// 離された。握りつぶしたキーなら取り除いて真を返す。
+    pub fn take(&mut self, vk: u32) -> bool {
+        self.keys.take(vk)
     }
 }
 
@@ -480,6 +556,46 @@ pub fn mouse_event(message: u32, mouse_data: u32) -> Option<MouseEvent> {
             (delta != 0).then_some(MouseEvent::Wheel { up: delta > 0 })
         }
         _ => None,
+    }
+}
+
+/// ホイールを回した量（`mouseData` の上位ワード。奥へ回すと正。1 段は 120）。
+pub fn wheel_delta(mouse_data: u32) -> i32 {
+    i32::from((mouse_data >> 16) as u16 as i16)
+}
+
+/// ホイールの 1 段の量（`WHEEL_DELTA`）。
+pub const WHEEL_NOTCH: i32 = 120;
+/// これだけ回さなかったら、足した量を捨てる。
+pub const WHEEL_RESET_MS: u32 = 500;
+
+/// ホイールを回した量を足して、1 段（[`WHEEL_NOTCH`]）に達するごとに数える。高分解能のホイールや
+/// タッチパッドは、1 段より小さい量を何度も送るので、1 回の出来事ごとに数えると多すぎる。
+/// 向きが変わったときと、[`WHEEL_RESET_MS`] 回さなかったときは、足した量を捨てる。
+#[derive(Debug, Default)]
+pub struct WheelAccumulator {
+    sum: i32,
+    last: u32,
+}
+
+impl WheelAccumulator {
+    /// 回した（`delta` は量、`time` は時刻）。1 段に達したら真（余りは次へ持ち越す）。
+    pub fn feed(&mut self, delta: i32, time: u32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        if self.sum != 0
+            && ((self.sum > 0) != (delta > 0) || time.wrapping_sub(self.last) > WHEEL_RESET_MS)
+        {
+            self.sum = 0;
+        }
+        self.last = time;
+        self.sum = self.sum.saturating_add(delta);
+        if self.sum.abs() >= WHEEL_NOTCH {
+            self.sum %= WHEEL_NOTCH;
+            return true;
+        }
+        false
     }
 }
 
@@ -562,6 +678,12 @@ impl CaptureMachine {
             candidate: None,
             lone: None,
         }
+    }
+
+    /// 待ち受けを始める前から押されていた修飾キーを知らせる（その修飾キーを押しながらキーを
+    /// 押せば、修飾キーつきのきっかけになる）。
+    pub fn seed_held(&mut self, held: HeldMods) {
+        self.held = held;
     }
 
     /// 単独で押して離した修飾キーのきっかけ。
@@ -793,14 +915,28 @@ mod tests {
         // 別の修飾キーを押しているときは単独ではない（呼ぶ側が知らせる）。
         t.on_key(0xA0, true, true);
         assert_eq!(t.on_key(0xA0, false, false), None);
-        // Ctrl を押して、Shift を押して離して、Ctrl を離す。
+        // Ctrl を押して、Shift を押して離して、Ctrl を離す（Shift を押したとき、Ctrl が押されて
+        // いることは呼ぶ側が知らせる）。
         t.on_key(0xA2, true, false);
-        t.on_key(0xA0, true, false);
+        t.on_key(0xA0, true, true);
         assert_eq!(t.on_key(0xA0, false, false), None);
         assert_eq!(t.on_key(0xA2, false, false), None);
         // その後は、また単独で使える。
         t.on_key(0xA2, true, false);
         assert_eq!(t.on_key(0xA2, false, false), Some(0xA2));
+    }
+
+    #[test]
+    fn alone_ignores_stale_held_modifier() {
+        let mut t = AloneTracker::default();
+        // LWin を押したが、「離した」が届かなかった（Win+L でロックしたなど）。
+        t.on_key(0x5B, true, false);
+        // ほかの修飾キーは押されていない（呼ぶ側が知らせる）ので、RCtrl だけで効く。
+        t.on_key(0xA3, true, false);
+        assert_eq!(t.on_key(0xA3, false, false), Some(0xA3));
+        // 残っていた覚えは捨てたので、LWin を押せば、繰り返しではなく新しい押下になる。
+        t.on_key(0x5B, true, false);
+        assert_eq!(t.on_key(0x5B, false, false), Some(0x5B));
     }
 
     #[test]
@@ -853,6 +989,110 @@ mod tests {
         assert!(!s.take(0x1B));
         assert!(s.take(0xFF));
         assert!(!s.take(0x41));
+    }
+
+    #[test]
+    fn key_set_contains() {
+        let mut s = KeySet::default();
+        assert!(!s.contains(0x41));
+        s.insert(0x41);
+        assert!(s.contains(0x41));
+        assert!(s.contains(0x41));
+        assert!(s.take(0x41));
+        assert!(!s.contains(0x41));
+    }
+
+    #[test]
+    fn no_key_up_keys() {
+        for vk in 0xF0..=0xF6 {
+            assert!(no_key_up(vk));
+        }
+        assert!(!no_key_up(0xEF));
+        assert!(!no_key_up(0xF7));
+        assert!(!no_key_up(0x14));
+    }
+
+    #[test]
+    fn swallowed_keys_repeat_and_release() {
+        let mut s = SwallowedKeys::default();
+        assert!(!s.repeat(0xA2, 0));
+        s.insert(0xA2, 100);
+        // 押しっぱなしの繰り返しは握りつぶす。
+        assert!(s.repeat(0xA2, 130));
+        assert!(s.repeat(0xA2, 160));
+        // 別のキーは関係ない。
+        assert!(!s.repeat(0x41, 160));
+        // 離したら忘れる。
+        assert!(s.take(0xA2));
+        assert!(!s.take(0xA2));
+        assert!(!s.repeat(0xA2, 200));
+    }
+
+    #[test]
+    fn swallowed_keys_stale_press() {
+        let mut s = SwallowedKeys::default();
+        s.insert(0x1B, 1000);
+        // 「離した」を見逃していた。新しい押下として通し、覚えを消す。
+        assert!(!s.repeat(0x1B, 1000 + SWALLOW_STALE_MS + 1));
+        assert!(!s.take(0x1B));
+        // 繰り返しが届き続ければ古くならない。
+        s.insert(0x1B, 0);
+        for i in 1..10 {
+            assert!(s.repeat(0x1B, i * 1000));
+        }
+        // 時刻が一周しても差で比べる。
+        s.insert(0x0D, u32::MAX - 10);
+        assert!(s.repeat(0x0D, 20));
+    }
+
+    #[test]
+    fn swallowed_keys_ignore_keys_without_up() {
+        let mut s = SwallowedKeys::default();
+        s.insert(0xF0, 0);
+        // 英数キーは「離した」が届かないので覚えない。すぐにもう一度押しても通す。
+        assert!(!s.repeat(0xF0, 10));
+        assert!(!s.take(0xF0));
+    }
+
+    #[test]
+    fn wheel_counts_whole_notches() {
+        let mut w = WheelAccumulator::default();
+        // 普通のホイールは 1 回ごとに 1 段。
+        assert!(w.feed(120, 0));
+        assert!(w.feed(120, 10));
+        assert!(w.feed(-120, 20));
+        // 高分解能のホイールは、120 に達したときだけ。
+        let mut w = WheelAccumulator::default();
+        let fired: Vec<bool> = (0..8).map(|i| w.feed(30, i * 10)).collect();
+        assert_eq!(fired, [false, false, false, true, false, false, false, true]);
+        // 余りは持ち越す。
+        let mut w = WheelAccumulator::default();
+        assert!(!w.feed(100, 0));
+        assert!(w.feed(100, 10)); // 200 → 1 段、80 を持ち越す
+        assert!(!w.feed(0, 20));
+        assert!(w.feed(40, 30));
+    }
+
+    #[test]
+    fn wheel_resets_on_direction_change_or_pause() {
+        let mut w = WheelAccumulator::default();
+        assert!(!w.feed(90, 0));
+        // 向きが変わったら、足した量を捨てる。
+        assert!(!w.feed(-90, 10));
+        assert!(w.feed(-30, 20));
+        // しばらく回さなかったら捨てる。
+        let mut w = WheelAccumulator::default();
+        assert!(!w.feed(90, 0));
+        assert!(!w.feed(90, WHEEL_RESET_MS + 1));
+        assert!(w.feed(30, WHEEL_RESET_MS + 2));
+    }
+
+    #[test]
+    fn wheel_delta_sign() {
+        assert_eq!(wheel_delta(120 << 16), 120);
+        assert_eq!(wheel_delta(((-120i16) as u16 as u32) << 16), -120);
+        assert_eq!(wheel_delta(((-30i16) as u16 as u32) << 16), -30);
+        assert_eq!(wheel_delta(0), 0);
     }
 
     #[test]
@@ -1068,6 +1308,22 @@ mod tests {
             &[(key(0xA5, true), 10), (CaptureInput::Mouse(MouseButtonTrigger::Middle), 20)],
         );
         assert_eq!(finished(s).as_deref(), Some("RAlt+MouseMiddle"));
+    }
+
+    #[test]
+    fn capture_seeded_modifier() {
+        // 待ち受けを始める前から Ctrl を押していた。そのまま A を押せば Ctrl+A。
+        let mut m = CaptureMachine::new(true, 0);
+        m.seed_held(HeldMods { rctrl: true, ..HeldMods::default() });
+        assert!(m.holding_modifier());
+        assert_eq!(finished(m.feed(key(0x41, true), 10)).as_deref(), Some("RCtrl+A"));
+        // Ctrl を離してから A を押せば A だけ。離しても、単独の Ctrl とはみなさない。
+        let mut m = CaptureMachine::new(false, 0);
+        m.seed_held(HeldMods { lctrl: true, ..HeldMods::default() });
+        assert_eq!(m.feed(key(0xA2, false), 10), CaptureStatus::Waiting);
+        assert!(!m.holding_modifier());
+        assert!(!m.waiting_second_tap());
+        assert_eq!(finished(m.feed(key(0x41, true), 20)).as_deref(), Some("A"));
     }
 
     #[test]

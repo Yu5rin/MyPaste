@@ -51,7 +51,7 @@ use crate::macros::RecordedEvent;
 use crate::remap_logic::{self, Hotkey};
 use crate::trigger_logic::{
     self, AloneTracker, CaptureInput, CaptureMachine, CaptureStatus, HeldMods, KeySet, MouseEvent,
-    RemapPhase, RemapTracker, RuleTable,
+    RemapPhase, RemapTracker, RuleTable, SwallowedKeys, WheelAccumulator,
 };
 use crate::typed_buffer::TypedBuffer;
 use crate::{actions, excel_check, sendinput};
@@ -73,8 +73,12 @@ static ACTIVE_TIME: AtomicU32 = AtomicU32::new(0);
 /// これだけ途切れたら、もう離されている。
 const ACTIVE_STALE_MS: u32 = 1500;
 
-/// 握りつぶすキーを覚える。
+/// 握りつぶすキーを覚える。「離した」が届かないキー（英数など）は覚えない（覚えると、
+/// 次に押したときに押しっぱなしの繰り返しとみなして握りつぶしてしまう）。
 fn set_active(vk: u32, time: u32) {
+    if trigger_logic::no_key_up(vk) {
+        return;
+    }
     ACTIVE_TIME.store(time, Ordering::SeqCst);
     ACTIVE_VK.store(vk, Ordering::SeqCst);
 }
@@ -483,6 +487,29 @@ fn released_by_us_bits() -> u32 {
     ours
 }
 
+/// 修飾キー（`bit`）の押下が、アプリが「離した」を送ったあとの、利用者が押したままの繰り返しか。
+///
+/// 印があるのに Windows からは離されて見えるなら、利用者は離していない（離せば印は消える）ので、
+/// 繰り返しとみなす。マクロの実行中は、印が古くならないようにする。
+fn released_by_us_repeat(bit: u32) -> bool {
+    if released_by_us_bits() & bit == 0 {
+        return false;
+    }
+    let windows_down = match bit {
+        MOD_CTRL => is_down(VK_CONTROL),
+        MOD_SHIFT => is_down(VK_SHIFT),
+        MOD_ALT => is_down(VK_MENU),
+        _ => is_down(VK_LWIN) || is_down(VK_RWIN),
+    };
+    if windows_down {
+        return false;
+    }
+    if actions::macro_running() {
+        RELEASED_AT.store(unsafe { GetTickCount() }, Ordering::SeqCst);
+    }
+    true
+}
+
 /// 押されている修飾キーが、設定した組み合わせとちょうど一致するか。
 ///
 /// アプリが「離した」を送ったが利用者はまだ押している修飾キー（[`RELEASED_BY_US`]）も、
@@ -542,10 +569,12 @@ struct HookState {
     typed_window: isize,
     /// 置き換え中のキー。
     remaps: RemapTracker,
-    /// 押下を握りつぶしたので、「離した」も握りつぶすキー。
-    pending_ups: KeySet,
+    /// 押下を握りつぶしたので、押しっぱなしの繰り返しと「離した」も握りつぶすキー。
+    pending_ups: SwallowedKeys,
     /// 押下を握りつぶしたので、「離した」も握りつぶすマウスのボタン（[`trigger_logic::button_slot`]）。
     pending_buttons: KeySet,
+    /// ホイールのきっかけで、回した量を足したもの。
+    wheel: WheelAccumulator,
 }
 
 impl HookState {
@@ -573,9 +602,46 @@ fn with_state<R>(f: impl FnOnce(&mut HookState) -> R) -> Option<R> {
     HOOK_STATE.with(|s| s.try_borrow_mut().ok().map(|mut s| f(&mut s)))
 }
 
+/// 置き換え先が押す修飾キー（[`MOD_CTRL`] などのビット）。
+fn remap_modifier_bits(to: &Hotkey) -> u32 {
+    modifier_bit(to.vk)
+        | (u32::from(to.ctrl) * MOD_CTRL)
+        | (u32::from(to.shift) * MOD_SHIFT)
+        | (u32::from(to.alt) * MOD_ALT)
+        | (u32::from(to.win) * MOD_WIN)
+}
+
 /// 置き換え先を、押す・離す。
 fn send_remap(to: &Hotkey, phase: RemapPhase) {
+    let bits = remap_modifier_bits(to);
+    match phase {
+        RemapPhase::Repeat => {
+            // 修飾キーへの置き換えで、動作の途中にアプリが離した（印がある）なら、押しっぱなしの
+            // 繰り返しで押し直さない（動作の途中で修飾キーが戻ってしまう）。動作のあとで押し直す。
+            let bit = modifier_bit(to.vk);
+            if bit != 0 && released_by_us_bits() & bit != 0 {
+                return;
+            }
+        }
+        RemapPhase::Up => {
+            // 置き換えで押した修飾キーを離すので、「アプリが離したが利用者はまだ押している」の印も
+            // 消す（残すと、動作のあとで押し直して、押されたままになる）。
+            RELEASED_BY_US.fetch_and(!bits, Ordering::SeqCst);
+        }
+        RemapPhase::Down => {}
+    }
+    if bits & MOD_CTRL != 0 && phase != RemapPhase::Repeat {
+        // 履歴の一覧は、Ctrl を押しているかをキーの出来事で覚えている。置き換えで押した Ctrl も
+        // 知らせる（修飾キーなので、一覧へのキーとしては扱われない）。
+        crate::history_window::hook_key(0x11, phase == RemapPhase::Down);
+    }
     sendinput::send_key_events(trigger_logic::remap_events(to, phase).as_slice());
+}
+
+/// 動作の実行を頼む。動作は文字を打ったり入力位置を変えたりするので、打った文字の覚えは捨てる。
+fn dispatch(action: Action, held: Hotkey) {
+    with_state(|s| s.typed.clear());
+    actions::dispatch(action, held);
 }
 
 /// 低レベルマウスフックのコールバック。
@@ -682,11 +748,21 @@ unsafe fn handle_mouse(message: u32, mouse: &MSLLHOOKSTRUCT) -> bool {
     let Some((action, held)) = find_mouse_rule(trigger) else {
         return false;
     };
-    if let MouseEvent::Button { button, .. } = event {
-        with_state(|s| s.pending_buttons.insert(trigger_logic::button_slot(button)));
+    match event {
+        MouseEvent::Button { button, .. } => {
+            with_state(|s| s.pending_buttons.insert(trigger_logic::button_slot(button)));
+        }
+        MouseEvent::Wheel { .. } => {
+            // 回した量が 1 段に達するごとに 1 回（高分解能のホイールやタッチパッドは、小さな量を
+            // 何度も送る）。達しないあいだも、アプリには渡さない。
+            let delta = trigger_logic::wheel_delta(mouse.mouseData);
+            if !with_state(|s| s.wheel.feed(delta, mouse.time)).unwrap_or(true) {
+                return true;
+            }
+        }
     }
     log::debug!("キー割り当て: {} を捕まえました", trigger.name());
-    actions::dispatch(action, held);
+    dispatch(action, held);
     true
 }
 
@@ -711,6 +787,9 @@ struct CaptureSession {
     hwnd: isize,
     msg: u32,
     machine: CaptureMachine,
+    /// 待ち受けを始める前から押されていたキー。押しっぱなしの繰り返しは、きっかけに使わずに
+    /// 握りつぶし、「離した」は通す（アプリは最初の押下を受け取っているので）。
+    pressed_before: KeySet,
 }
 
 static CAPTURE: Mutex<Option<CaptureSession>> = Mutex::new(None);
@@ -738,9 +817,13 @@ fn post(hwnd: isize, msg: u32, wparam: usize) {
     }
 }
 
-/// 入力待ち受けを終える（決まった・取りやめた・時間切れ）。`hwnd` へメッセージを 1 回だけ送る
-/// （待ち受けは [`CAPTURE`] から取り出してから渡すので、2 回は来ない）。
-fn finish_capture(session: CaptureSession, result: Option<String>) {
+/// 入力待ち受けを終える（決まった・取りやめた・時間切れ）。`current` は [`CAPTURE`] の中身で、
+/// ロックを取ったまま呼ぶ（終えるのと、次の [`capture_start`] が入れ違わないように）。
+/// `hwnd` へメッセージを 1 回だけ送る（待ち受けを取り出すので、2 回は来ない）。
+fn finish_capture(current: &mut Option<CaptureSession>, result: Option<String>) {
+    let Some(session) = current.take() else {
+        return;
+    };
     let available = result.is_some();
     match &result {
         Some(text) => log::debug!("入力待ち受け: {text} を捕まえました"),
@@ -754,17 +837,28 @@ fn finish_capture(session: CaptureSession, result: Option<String>) {
 
 /// 入力待ち受けに出来事を渡し、決まったら終える。
 fn capture_feed(input: CaptureInput) {
-    let now = unsafe { GetTickCount() };
     let mut guard = lock(&CAPTURE);
+    // 時刻はロックを取ってから読む（時間を測るスレッドとフックで、時刻の順が入れ替わらないように）。
+    let now = unsafe { GetTickCount() };
     let Some(session) = guard.as_mut() else {
         return;
     };
     if let CaptureStatus::Finished(result) = session.machine.feed(input, now) {
-        let session = guard.take();
-        drop(guard);
-        if let Some(session) = session {
-            finish_capture(session, result.map(|t| t.format()));
-        }
+        finish_capture(&mut guard, result.map(|t| t.format()));
+    }
+}
+
+/// 待ち受けを始める前から押されていたキーの出来事か。押下（押しっぱなしの繰り返し）なら真を返す。
+/// 「離した」なら覚えから外して真を返す。
+fn capture_pressed_before(vk: u32, down: bool) -> bool {
+    let mut guard = lock(&CAPTURE);
+    let Some(session) = guard.as_mut() else {
+        return false;
+    };
+    if down {
+        session.pressed_before.contains(vk)
+    } else {
+        session.pressed_before.take(vk)
     }
 }
 
@@ -788,6 +882,17 @@ fn capture_holding_modifier() -> bool {
 #[allow(dead_code)] // キー割り当て画面から使う
 pub fn capture_start(hwnd: isize, msg: u32, distinguish_sides: bool) {
     let id = CAPTURE_ID.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    // いま押されているキー（ボタンを押すのに使った Enter や、押したままの Ctrl など）。
+    // マウスのボタン（0x01〜0x06）と、「離した」が届かないキーは除く。
+    let mut pressed_before = KeySet::default();
+    for vk in 0x07..=0xFEu32 {
+        if !trigger_logic::no_key_up(vk) && is_down(VIRTUAL_KEY(vk as u16)) {
+            pressed_before.insert(vk);
+        }
+    }
+    let mut machine = CaptureMachine::new(distinguish_sides, unsafe { GetTickCount() });
+    // 押したままの修飾キーは、そのままキーを押せば修飾キーつきのきっかけになるよう知らせる。
+    machine.seed_held(held_mods());
     let previous = {
         let mut guard = lock(&CAPTURE);
         let previous = guard.take();
@@ -795,16 +900,17 @@ pub fn capture_start(hwnd: isize, msg: u32, distinguish_sides: bool) {
             id,
             hwnd,
             msg,
-            machine: CaptureMachine::new(distinguish_sides, unsafe { GetTickCount() }),
+            machine,
+            pressed_before,
         });
+        *lock(&CAPTURE_RESULT) = None;
+        CAPTURING.store(true, Ordering::SeqCst);
         previous
     };
     if let Some(previous) = previous {
         // 前の待ち受けは取りやめにする（その画面には「取りやめた」を知らせる）。
         post(previous.hwnd, previous.msg, 0);
     }
-    *lock(&CAPTURE_RESULT) = None;
-    CAPTURING.store(true, Ordering::SeqCst);
     reset_transient();
     let spawned = std::thread::Builder::new()
         .name("capture-timer".into())
@@ -824,10 +930,7 @@ pub fn capture_start(hwnd: isize, msg: u32, distinguish_sides: bool) {
 /// 入力待ち受けを取りやめる（`hwnd` へメッセージを送る。結果は `None`）。
 #[allow(dead_code)] // キー割り当て画面から使う
 pub fn capture_cancel() {
-    let session = lock(&CAPTURE).take();
-    if let Some(session) = session {
-        finish_capture(session, None);
-    }
+    finish_capture(&mut lock(&CAPTURE), None);
 }
 
 /// 捕まえたきっかけを、設定の書き方（[`crate::hotkey_rules::Trigger::format`]）で取り出す。
@@ -997,6 +1100,13 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     if !is_self {
         let bit = modifier_bit(kb.vkCode);
         if bit != 0 {
+            let key_down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if key_down && !injected && released_by_us_repeat(bit) {
+                // 押したままの修飾キーの繰り返し（マウスのきっかけでは、修飾キー自身が繰り返す）。
+                // 通すと、動作の途中でアプリが離した修飾キーが押し直されてしまう。印は残し、
+                // 動作のあとで押し直す（[`repress_released_modifiers`]）。
+                return true;
+            }
             RELEASED_BY_US.fetch_and(!bit, Ordering::SeqCst);
         }
     }
@@ -1033,9 +1143,17 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
     // 2. 入力待ち受け: 利用者のキーはすべて握りつぶす。ただし、待ち受けを始める前から押されて
     // いたキーの「離した」は通す（握りつぶすと、アプリからは押されたままに見える）。
     if CAPTURING.load(Ordering::SeqCst) {
+        if capture_pressed_before(raw_vk, down) {
+            // 始める前から押されていたキー。繰り返しはきっかけに使わずに握りつぶし、「離した」は
+            // 通す（修飾キーなら、離したことを待ち受けに知らせる）。
+            if !down {
+                capture_feed(CaptureInput::Key { vk: raw_vk, down });
+            }
+            return down;
+        }
         capture_feed(CaptureInput::Key { vk: raw_vk, down });
         if down {
-            with_state(|s| s.pending_ups.insert(raw_vk));
+            with_state(|s| s.pending_ups.insert(raw_vk, kb.time));
             return true;
         }
         let ours = with_state(|s| s.pending_ups.take(raw_vk)).unwrap_or(false);
@@ -1045,8 +1163,13 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         return ours;
     }
 
-    // 3. 押下を握りつぶしたキーの「離した」も握りつぶす。
-    if !down && with_state(|s| s.pending_ups.take(raw_vk)).unwrap_or(false) {
+    // 3. 押下を握りつぶしたキーの、押しっぱなしの繰り返しと「離した」も握りつぶす（繰り返しを
+    // 通すと、Windows からは押されているのに「離した」は握りつぶすので、押されたままになる）。
+    if down {
+        if with_state(|s| s.pending_ups.repeat(raw_vk, kb.time)).unwrap_or(false) {
+            return true;
+        }
+    } else if with_state(|s| s.pending_ups.take(raw_vk)).unwrap_or(false) {
         let _ = ACTIVE_VK.compare_exchange(raw_vk, 0, Ordering::SeqCst, Ordering::SeqCst);
         return true;
     }
@@ -1057,7 +1180,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         if raw_vk == VK_PAUSE {
             if down {
                 record_pause();
-                with_state(|s| s.pending_ups.insert(raw_vk));
+                with_state(|s| s.pending_ups.insert(raw_vk, kb.time));
             }
             return true;
         }
@@ -1076,8 +1199,9 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         log::debug!("マクロ: Esc で止めます");
         actions::cancel_macro();
         with_state(|s| {
-            s.pending_ups.insert(raw_vk);
+            s.pending_ups.insert(raw_vk, kb.time);
             s.alone.reset();
+            s.typed.clear();
         });
         return true;
     }
@@ -1090,6 +1214,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
                 s.remaps.start(raw_vk, to, kb.time);
                 // 置き換えた修飾キーは、修飾キーだけの判定では、ほかのキーとして数える。
                 s.alone.on_key(0, true, false);
+                s.typed.clear();
             });
             send_remap(&to, RemapPhase::Down);
             log::debug!(
@@ -1115,7 +1240,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
                 DOUBLE_TAP.with(|d| d.borrow_mut().on_key(key, raw_vk, down, kb.time, interval));
             if fired {
                 log::debug!("クリップボードの履歴: 2 回押しを捕まえました");
-                actions::dispatch(Action::ClipboardHistory, Hotkey::unpack(0));
+                dispatch(Action::ClipboardHistory, Hotkey::unpack(0));
             }
         }
         // キー割り当ての 2 回押し（キーはそのまま通す）。履歴の 2 回押しと同じ修飾キーなら、
@@ -1132,15 +1257,16 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
             if fired && history_double != Some(key) {
                 if let Some(action) = find_double_rule(key) {
                     log::debug!("キー割り当て: 2 回押しを捕まえました");
-                    actions::dispatch(action, Hotkey::NONE);
+                    dispatch(action, Hotkey::NONE);
                 }
             }
         }
         // 修飾キーだけを押して離した（キーはそのまま通す。Alt・Win は下で扱う）。
+        // アプリが「離した」を送ったが利用者はまだ押している修飾キーも、押されているものとして数える。
         let others = is_modifier && down && {
             let mut held = held_mods();
             held.set(raw_vk, false);
-            held.any()
+            held.any() || released_by_us_bits() & !modifier_bit(raw_vk) != 0
         };
         let alone = with_state(|s| s.alone.on_key(raw_vk, down, others)).flatten();
         if let Some(alone_vk) = alone {
@@ -1150,7 +1276,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
                         "キー割り当て: {}（単独）を捕まえました",
                         remap_logic::modifier_name(alone_vk).unwrap_or("?")
                     );
-                    actions::dispatch(action, Hotkey::NONE);
+                    dispatch(action, Hotkey::NONE);
                     if matches!(
                         trigger_logic::modifier_kind_bit(alone_vk),
                         trigger_logic::MOD_ALT | trigger_logic::MOD_WIN
@@ -1174,6 +1300,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
                 && crate::history_window::is_open()
                 && matches!(find_rule(vk), Some((Action::ClipboardHistory, _)))));
     if !is_history_key && crate::history_window::hook_key(raw_vk, down) {
+        with_state(|s| s.typed.clear());
         return true;
     }
 
@@ -1197,6 +1324,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         if raw_vk == hotkey.vk && modifiers_match(&hotkey) {
             if is_enabled() && is_target_foreground() {
                 set_active(raw_vk, kb.time);
+                with_state(|s| s.typed.clear());
                 sendinput::send_paste_values(&hotkey);
                 log::debug!("{} -> Ctrl+Shift+V を送りました", hotkey.format());
                 return true;
@@ -1220,7 +1348,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
             if raw_vk == history.vk && modifiers_match(&history) {
                 set_active(raw_vk, kb.time);
                 log::debug!("クリップボードの履歴: {} を捕まえました", history.format());
-                actions::dispatch(Action::ClipboardHistory, history);
+                dispatch(Action::ClipboardHistory, history);
                 return true;
             }
         }
@@ -1228,7 +1356,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         if let Some((action, rule_hotkey)) = find_rule(vk) {
             set_active(raw_vk, kb.time);
             log::debug!("キー割り当て: {} を捕まえました", rule_hotkey.format());
-            actions::dispatch(action, rule_hotkey);
+            dispatch(action, rule_hotkey);
             return true;
         }
         if is_modifier {
@@ -1236,8 +1364,16 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         }
         // キーの置き換え（修飾キー以外）。押したキーは握りつぶし、代わりのキーを押す。
         if let Some(to) = find_remap_key(vk) {
-            with_state(|s| s.remaps.start(raw_vk, to, kb.time));
-            send_remap(&to, RemapPhase::Down);
+            with_state(|s| s.typed.clear());
+            if trigger_logic::no_key_up(raw_vk) {
+                // 「離した」が届かないキー（英数など）は、追いかけずに、押して離すのを 1 回送る
+                // （押したままにすると、離す時が来ない）。
+                send_remap(&to, RemapPhase::Down);
+                send_remap(&to, RemapPhase::Up);
+            } else {
+                with_state(|s| s.remaps.start(raw_vk, to, kb.time));
+                send_remap(&to, RemapPhase::Down);
+            }
             log::debug!(
                 "キーの置き換え: {} -> {}",
                 remap_logic::key_name(vk).unwrap_or("?"),
@@ -1247,7 +1383,7 @@ unsafe fn handle_key(message: u32, kb: &KBDLLHOOKSTRUCT) -> bool {
         }
         // 文字の入力のきっかけ。
         if HAS_TYPED.load(Ordering::SeqCst) && rules_enabled() {
-            return typed_key_down(raw_vk, kb.scanCode);
+            return typed_key_down(raw_vk, kb.scanCode, kb.time);
         }
         return false;
     }
@@ -1299,7 +1435,13 @@ unsafe fn key_to_char(vk: u32, scan: u32, foreground: HWND) -> Option<char> {
 
 /// 文字の入力のきっかけを調べる（キーを押したとき）。握りつぶすなら真（区切りのキーで決まった
 /// とき）。
-unsafe fn typed_key_down(vk: u32, scan: u32) -> bool {
+unsafe fn typed_key_down(vk: u32, scan: u32, time: u32) -> bool {
+    // マクロの実行中は、入力位置が打った文字のすぐ後ろとは限らないので、きっかけにしない
+    // （消す文字数が合わない）。区切りのキーも握りつぶさない。
+    if actions::macro_running() {
+        with_state(|s| s.typed.clear());
+        return false;
+    }
     let foreground = GetForegroundWindow();
     // ウィンドウが変わったら、前のウィンドウで打った文字は捨てる。
     with_state(|s| {
@@ -1326,7 +1468,7 @@ unsafe fn typed_key_down(vk: u32, scan: u32) -> bool {
         // Space・Enter・Tab は区切り。`TypedEnd:` が当てはまれば、握りつぶして実行を頼む。
         // Space は、当てはまらなければ文字として覚える。
         0x20 | 0x0D | 0x09 => {
-            if fire_typed(true, Some(vk)) {
+            if fire_typed(true, Some(vk), time) {
                 return true;
             }
             if vk != 0x20 {
@@ -1345,13 +1487,13 @@ unsafe fn typed_key_down(vk: u32, scan: u32) -> bool {
         return false;
     };
     with_state(|s| s.typed.push(c));
-    fire_typed(false, None);
+    fire_typed(false, None, time);
     false
 }
 
 /// 打った文字の終わりが、文字の入力のきっかけに当てはまれば実行を頼む。`terminator` は区切りの
-/// キー（`TypedEnd:` を調べるとき）。当てはまったら真。
-fn fire_typed(on_terminator: bool, terminator: Option<u32>) -> bool {
+/// キー（`TypedEnd:` を調べるとき）、`time` はそのキーが届いた時刻。当てはまったら真。
+fn fire_typed(on_terminator: bool, terminator: Option<u32>, time: u32) -> bool {
     let found = with_rules(|c| {
         if on_terminator && !c.table.has_typed_end() {
             return None;
@@ -1374,7 +1516,7 @@ fn fire_typed(on_terminator: bool, terminator: Option<u32>) -> bool {
         s.typed.clear();
         if let Some(vk) = terminator {
             // 区切りのキーは握りつぶしたので、その「離した」も握りつぶす。
-            s.pending_ups.insert(vk);
+            s.pending_ups.insert(vk, time);
         }
     });
     // 打ち直す区切りのキー（Shift を押していれば Shift つき）。
