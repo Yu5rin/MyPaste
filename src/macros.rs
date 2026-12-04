@@ -2001,5 +2001,474 @@ mod exec_tests {
         assert_eq!(click_gap_ms(100), 25);
         assert_eq!(click_gap_ms(0), 1);
         assert_eq!(click_gap_ms(5000), 30);
+
+// ---- 画面の補助（macro_window が使う）----
+//
+// 手順の編集画面（[`crate::macro_window`]）で使う、Win32 に触れない判断をまとめる。
+// 手順の初期値、一覧の字下げ、手順の追加・複製・削除・移動（くり返しの組を崩さないように）、
+// 入力欄の数の読み取り。
+
+/// 手順の種類（settings.json の名前, 画面に出す名前）。手順の編集画面の「追加」もこの順に並べる。
+pub const STEP_KINDS: [(&str, &str); 13] = [
+    ("key", "キー"),
+    ("text", "文字"),
+    ("click", "クリック"),
+    ("move", "マウスを動かす"),
+    ("wheel", "ホイール"),
+    ("wait", "待つ"),
+    ("run", "プログラムを開く"),
+    ("snippet", "定型文を貼り付け"),
+    ("paste_plain", "書式なしで貼り付け"),
+    ("cursor_save", "カーソル位置を覚える"),
+    ("cursor_restore", "カーソル位置に戻す"),
+    ("loop_start", "くり返し（ここから）"),
+    ("loop_end", "くり返し（ここまで）"),
+];
+
+/// 手順の種類を、比べやすい形（小文字・前後の空白なし）で返す。
+pub fn step_kind(setting: &MacroStepSetting) -> String {
+    setting.r#type.trim().to_ascii_lowercase()
+}
+
+/// 手順の種類の、画面に出す名前（知らない種類はそのまま）。
+pub fn kind_label(kind: &str) -> &str {
+    STEP_KINDS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(kind.trim()))
+        .map_or(kind, |(_, label)| label)
+}
+
+/// 「追加」で入れる手順の初期値。文字・開くもの・定型文の名前は空にしておく（書いてもらう）。
+pub fn default_step(kind: &str) -> MacroStepSetting {
+    let base = MacroStepSetting {
+        r#type: kind.to_string(),
+        ..Default::default()
+    };
+    match kind {
+        "key" => MacroStepSetting {
+            value: "Enter".into(),
+            ..base
+        },
+        "text" => MacroStepSetting {
+            input: "paste".into(),
+            ..base
+        },
+        "click" => MacroStepSetting {
+            button: "left".into(),
+            count: 1,
+            ..base
+        },
+        "move" => MacroStepSetting {
+            mode: "screen".into(),
+            ..base
+        },
+        "wheel" => MacroStepSetting { amount: -3, ..base },
+        "wait" => MacroStepSetting { ms: 500, ..base },
+        "loop_start" => MacroStepSetting { count: 2, ..base },
+        _ => base,
+    }
+}
+
+/// 一覧に出すときの字下げの深さ（くり返しの中ほど深い）。「ここまで」は「ここから」と同じ深さ。
+pub fn step_depths(steps: &[MacroStepSetting]) -> Vec<usize> {
+    let mut depth = 0usize;
+    steps
+        .iter()
+        .map(|step| match step_kind(step).as_str() {
+            "loop_start" => {
+                depth += 1;
+                depth - 1
+            }
+            "loop_end" => {
+                depth = depth.saturating_sub(1);
+                depth
+            }
+            _ => depth,
+        })
+        .collect()
+}
+
+/// 一覧の 1 行（例 `3. 　　キー Ctrl+A`）。読めない手順には印を付ける。
+pub fn step_row(number: usize, depth: usize, setting: &MacroStepSetting) -> String {
+    let text = match Step::from_setting(setting) {
+        Ok(step) => describe_step(&step),
+        Err(_) => format!("［誤りあり］{}", kind_label(&setting.r#type)),
+    };
+    format!("{number}. {}{text}", "　　".repeat(depth))
+}
+
+/// 一覧のすべての行。
+pub fn step_rows(steps: &[MacroStepSetting]) -> Vec<String> {
+    steps
+        .iter()
+        .zip(step_depths(steps))
+        .enumerate()
+        .map(|(i, (step, depth))| step_row(i + 1, depth, step))
+        .collect()
+}
+
+/// `index` のくり返しの印（「ここから」か「ここまで」）と組になる印の位置。組が無ければ `None`。
+pub fn matching_loop(steps: &[MacroStepSetting], index: usize) -> Option<usize> {
+    let kind = step_kind(steps.get(index)?);
+    let mut depth = 0usize;
+    match kind.as_str() {
+        "loop_start" => {
+            for (i, step) in steps.iter().enumerate().skip(index) {
+                match step_kind(step).as_str() {
+                    "loop_start" => depth += 1,
+                    "loop_end" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        "loop_end" => {
+            for i in (0..=index).rev() {
+                match step_kind(&steps[i]).as_str() {
+                    "loop_end" => depth += 1,
+                    "loop_start" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// くり返しの「ここから」と「ここまで」がすべて組になっているか。
+fn loops_balanced(steps: &[MacroStepSetting]) -> bool {
+    let mut depth = 0usize;
+    for step in steps {
+        match step_kind(step).as_str() {
+            "loop_start" => depth += 1,
+            "loop_end" => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// `at` の位置（長さを超えるときは最後）に手順を入れる。[`MAX_STEPS`] を超える分は入れない。
+/// 入れた数を返す。
+pub fn insert_steps(steps: &mut Vec<MacroStepSetting>, at: usize, new: Vec<MacroStepSetting>) -> usize {
+    let room = MAX_STEPS.saturating_sub(steps.len());
+    let at = at.min(steps.len());
+    let new: Vec<_> = new.into_iter().take(room).collect();
+    let count = new.len();
+    steps.splice(at..at, new);
+    count
+}
+
+/// `index` の手順を複製して、すぐ下に入れる。くり返しの印なら、組になる印までをまとめて
+/// 複製し、その組の下に入れる。入れた先頭の位置を返す（上限を超えるときは何もせず `None`）。
+pub fn duplicate_step(steps: &mut Vec<MacroStepSetting>, index: usize) -> Option<usize> {
+    steps.get(index)?;
+    let (first, last) = match matching_loop(steps, index) {
+        Some(other) => (index.min(other), index.max(other)),
+        None => (index, index),
+    };
+    let block: Vec<_> = steps[first..=last].to_vec();
+    if steps.len() + block.len() > MAX_STEPS {
+        return None;
+    }
+    steps.splice(last + 1..last + 1, block);
+    Some(last + 1)
+}
+
+/// `index` の手順を消す。くり返しの印なら、組になる印も消す（中の手順は残す）。
+/// 消したあとに選ぶ位置を返す（空になったら `None`）。
+pub fn delete_step(steps: &mut Vec<MacroStepSetting>, index: usize) -> Option<usize> {
+    if index >= steps.len() {
+        return None;
+    }
+    let mut removed = vec![index];
+    removed.extend(matching_loop(steps, index));
+    removed.sort_unstable();
+    for i in removed.iter().rev() {
+        steps.remove(*i);
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    let above = removed.iter().filter(|i| **i < index).count();
+    Some((index - above).min(steps.len() - 1))
+}
+
+/// `index` の手順を 1 つ上（`up`）か下へ動かし、動かした先の位置を返す。端にあるときや、
+/// くり返しの組が崩れる（「ここまで」が「ここから」より上になる）ときは動かさずに `None`。
+pub fn move_step(steps: &mut [MacroStepSetting], index: usize, up: bool) -> Option<usize> {
+    let to = if up { index.checked_sub(1)? } else { index + 1 };
+    if index >= steps.len() || to >= steps.len() {
+        return None;
+    }
+    let before = loops_balanced(steps);
+    steps.swap(index, to);
+    if before && !loops_balanced(steps) {
+        steps.swap(index, to);
+        return None;
+    }
+    Some(to)
+}
+
+/// 全角の数字や記号を半角にそろえる（数の入力欄に日本語入力のまま打った場合に備える）。
+fn ascii_number(text: &str) -> String {
+    text.trim()
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            '．' => '.',
+            '－' | '−' => '-',
+            '＋' => '+',
+            other => other,
+        })
+        .collect()
+}
+
+/// ミリ秒の欄を読む（空なら 0）。0〜`max` の整数でなければ `None`。
+pub fn parse_ms(text: &str, max: u32) -> Option<u32> {
+    let text = ascii_number(text);
+    if text.is_empty() {
+        return Some(0);
+    }
+    text.parse::<u32>().ok().filter(|v| *v <= max)
+}
+
+/// 秒の欄（`1`、`0.5`、`1.25` など。小数は 3 桁まで）を読み、ミリ秒にする。読めなければ `None`。
+pub fn parse_seconds(text: &str) -> Option<u32> {
+    let text = ascii_number(text);
+    let (whole, frac) = text.split_once('.').unwrap_or((&text, ""));
+    if whole.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !whole.chars().all(|c| c.is_ascii_digit())
+        || !frac.chars().all(|c| c.is_ascii_digit())
+        || frac.len() > 3
+    {
+        return None;
+    }
+    let whole: u32 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let frac: u32 = format!("{frac:0<3}").parse().ok()?;
+    whole.checked_mul(1000)?.checked_add(frac)
+}
+
+/// 符号付きの整数の欄を読む（空は `None`）。
+pub fn parse_int(text: &str) -> Option<i32> {
+    ascii_number(text).parse::<i32>().ok()
+}
+
+/// [`compile_steps`] の誤り（`手順 3: ...`）から、誤りのある手順の位置（0 から）を取り出す。
+pub fn error_step_index(message: &str) -> Option<usize> {
+    let rest = message.strip_prefix("手順 ")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if !rest[digits.len()..].starts_with(':') {
+        return None;
+    }
+    digits.parse::<usize>().ok()?.checked_sub(1)
+}
+
+/// 読める手順だけで数えた、待ち時間の合計（ミリ秒）。
+fn settings_wait_ms(steps: &[MacroStepSetting]) -> u64 {
+    let parsed: Vec<Step> = steps.iter().filter_map(|s| Step::from_setting(s).ok()).collect();
+    total_wait_ms(&parsed)
+}
+
+/// 手順の編集画面の下に出す 1 行（例 `手順 5 / 200・待ち時間の合計 1.5 秒（上限 60 秒）`）。
+pub fn editor_summary(steps: &[MacroStepSetting]) -> String {
+    format!(
+        "手順 {} / {MAX_STEPS}・待ち時間の合計 {} 秒（上限 {} 秒）",
+        steps.len(),
+        format_seconds(settings_wait_ms(steps)),
+        format_seconds(MAX_TOTAL_MS)
+    )
+}
+
+/// キー割り当て画面に出す手順のまとめ（例 `5 手順（合計の待ち時間 1.5 秒）`）。
+pub fn steps_summary(steps: &[MacroStepSetting]) -> String {
+    if steps.is_empty() {
+        return "手順がありません（「手順を編集...」で入れます）".into();
+    }
+    format!(
+        "{} 手順（合計の待ち時間 {} 秒）",
+        steps.len(),
+        format_seconds(settings_wait_ms(steps))
+    )
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    fn kinds(steps: &[MacroStepSetting]) -> Vec<String> {
+        steps.iter().map(step_kind).collect()
+    }
+
+    fn list(kinds: &[&str]) -> Vec<MacroStepSetting> {
+        kinds.iter().map(|k| default_step(k)).collect()
+    }
+
+    #[test]
+    fn defaults_are_known_kinds() {
+        for (kind, label) in STEP_KINDS {
+            let step = default_step(kind);
+            assert_eq!(step.r#type, kind);
+            assert_eq!(kind_label(kind), label);
+            // 書いてもらう欄のあるもの以外は、そのまま使える
+            let ok = Step::from_setting(&step).is_ok();
+            assert_eq!(ok, !matches!(kind, "text" | "run" | "snippet"), "{kind}");
+        }
+        assert_eq!(kind_label("fly"), "fly");
+        assert_eq!(kind_label(" KEY "), "キー");
+    }
+
+    #[test]
+    fn rows_are_indented() {
+        let steps = list(&["key", "loop_start", "wait", "loop_start", "key", "loop_end", "loop_end", "text"]);
+        assert_eq!(step_depths(&steps), vec![0, 0, 1, 1, 2, 1, 0, 0]);
+        let rows = step_rows(&steps);
+        assert_eq!(rows[0], "1. キー Enter");
+        assert_eq!(rows[2], "3. 　　0.5 秒待つ");
+        assert_eq!(rows[4], "5. 　　　　キー Enter");
+        assert_eq!(rows[6], "7. くり返しここまで");
+        assert_eq!(rows[7], "8. ［誤りあり］文字");
+        // 組にならない「ここまで」があっても字下げは 0 より浅くならない
+        assert_eq!(step_depths(&list(&["loop_end", "key"])), vec![0, 0]);
+    }
+
+    #[test]
+    fn finds_loop_pairs() {
+        let steps = list(&["loop_start", "loop_start", "key", "loop_end", "key", "loop_end", "loop_end"]);
+        assert_eq!(matching_loop(&steps, 0), Some(5));
+        assert_eq!(matching_loop(&steps, 5), Some(0));
+        assert_eq!(matching_loop(&steps, 1), Some(3));
+        assert_eq!(matching_loop(&steps, 3), Some(1));
+        assert_eq!(matching_loop(&steps, 2), None);
+        assert_eq!(matching_loop(&steps, 6), None);
+        assert_eq!(matching_loop(&steps, 9), None);
+    }
+
+    #[test]
+    fn inserts_up_to_limit() {
+        let mut steps = list(&["key", "wait"]);
+        assert_eq!(insert_steps(&mut steps, 1, list(&["text"])), 1);
+        assert_eq!(kinds(&steps), ["key", "text", "wait"]);
+        assert_eq!(insert_steps(&mut steps, 99, list(&["click"])), 1);
+        assert_eq!(kinds(&steps)[3], "click");
+        let mut full = vec![default_step("key"); MAX_STEPS - 1];
+        assert_eq!(insert_steps(&mut full, 0, list(&["wait", "wait", "wait"])), 1);
+        assert_eq!(full.len(), MAX_STEPS);
+        assert_eq!(step_kind(&full[0]), "wait");
+    }
+
+    #[test]
+    fn duplicates_whole_loops() {
+        let mut steps = list(&["key", "loop_start", "wait", "loop_end", "text"]);
+        assert_eq!(duplicate_step(&mut steps, 0), Some(1));
+        assert_eq!(kinds(&steps), ["key", "key", "loop_start", "wait", "loop_end", "text"]);
+        // 「ここまで」を選んでも、組ごと複製して組の下に入れる
+        assert_eq!(duplicate_step(&mut steps, 4), Some(5));
+        assert_eq!(
+            kinds(&steps),
+            ["key", "key", "loop_start", "wait", "loop_end", "loop_start", "wait", "loop_end", "text"]
+        );
+        assert_eq!(duplicate_step(&mut steps, 99), None);
+        let mut full = vec![default_step("key"); MAX_STEPS];
+        assert_eq!(duplicate_step(&mut full, 0), None);
+        assert_eq!(full.len(), MAX_STEPS);
+    }
+
+    #[test]
+    fn deletes_loop_markers_in_pairs() {
+        let mut steps = list(&["key", "loop_start", "wait", "loop_end", "text"]);
+        assert_eq!(delete_step(&mut steps, 3), Some(2));
+        assert_eq!(kinds(&steps), ["key", "wait", "text"]);
+        assert_eq!(delete_step(&mut steps, 2), Some(1));
+        assert_eq!(delete_step(&mut steps, 0), Some(0));
+        assert_eq!(delete_step(&mut steps, 0), None);
+        assert!(steps.is_empty());
+        let mut steps = list(&["loop_start", "wait", "loop_end"]);
+        assert_eq!(delete_step(&mut steps, 0), Some(0));
+        assert_eq!(kinds(&steps), ["wait"]);
+        // 組の無い印は、それだけ消す
+        let mut steps = list(&["key", "loop_end"]);
+        assert_eq!(delete_step(&mut steps, 1), Some(0));
+        assert_eq!(kinds(&steps), ["key"]);
+    }
+
+    #[test]
+    fn moves_without_breaking_loops() {
+        let mut steps = list(&["key", "loop_start", "wait", "loop_end"]);
+        assert_eq!(move_step(&mut steps, 0, true), None);
+        assert_eq!(move_step(&mut steps, 3, false), None);
+        // 「ここから」を上へ動かすと、くり返しの範囲が広がる
+        assert_eq!(move_step(&mut steps, 1, true), Some(0));
+        assert_eq!(kinds(&steps), ["loop_start", "key", "wait", "loop_end"]);
+        // 「ここまで」を「ここから」より上へは動かせない
+        let mut steps = list(&["loop_start", "loop_end", "key"]);
+        assert_eq!(move_step(&mut steps, 1, true), None);
+        assert_eq!(move_step(&mut steps, 0, false), None);
+        assert_eq!(kinds(&steps), ["loop_start", "loop_end", "key"]);
+        // もともと組が崩れていれば、動かせる
+        let mut steps = list(&["loop_end", "key"]);
+        assert_eq!(move_step(&mut steps, 0, false), Some(1));
+    }
+
+    #[test]
+    fn parses_numbers() {
+        assert_eq!(parse_ms("", 100), Some(0));
+        assert_eq!(parse_ms(" 50 ", 100), Some(50));
+        assert_eq!(parse_ms("１００", 100), Some(100));
+        assert_eq!(parse_ms("101", 100), None);
+        assert_eq!(parse_ms("-1", 100), None);
+        assert_eq!(parse_seconds("1"), Some(1000));
+        assert_eq!(parse_seconds("0.5"), Some(500));
+        assert_eq!(parse_seconds(".25"), Some(250));
+        assert_eq!(parse_seconds("1.25"), Some(1250));
+        assert_eq!(parse_seconds("２．５"), Some(2500));
+        assert_eq!(parse_seconds("3."), Some(3000));
+        assert_eq!(parse_seconds("0.0005"), None);
+        assert_eq!(parse_seconds(""), None);
+        assert_eq!(parse_seconds("."), None);
+        assert_eq!(parse_seconds("-1"), None);
+        assert_eq!(parse_seconds("1,5"), None);
+        assert_eq!(parse_int("-3"), Some(-3));
+        assert_eq!(parse_int("－１２"), Some(-12));
+        assert_eq!(parse_int("+4"), Some(4));
+        assert_eq!(parse_int(""), None);
+        assert_eq!(parse_int("1.5"), None);
+    }
+
+    #[test]
+    fn finds_error_step() {
+        assert_eq!(error_step_index("手順 3: 待つ時間は..."), Some(2));
+        assert_eq!(error_step_index("手順 12: x"), Some(11));
+        assert_eq!(error_step_index("手順を 1 つ以上入れてください"), None);
+        assert_eq!(error_step_index("手順 0: x"), None);
+        // compile_steps の誤りと合わせる
+        let steps = list(&["key", "text"]);
+        let e = compile_steps(&steps).unwrap_err();
+        assert_eq!(error_step_index(&e), Some(1));
+    }
+
+    #[test]
+    fn summaries() {
+        let steps = list(&["loop_start", "wait", "loop_end", "key", "text"]);
+        // 読めない手順（空の文字）は待ち時間に数えない。くり返しの回数は掛ける
+        assert_eq!(editor_summary(&steps), "手順 5 / 200・待ち時間の合計 1 秒（上限 60 秒）");
+        assert_eq!(steps_summary(&steps), "5 手順（合計の待ち時間 1 秒）");
+        assert!(steps_summary(&[]).starts_with("手順がありません"));
     }
 }
