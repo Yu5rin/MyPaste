@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::macros::MacroStepSetting;
+
 /// settings.json を書き換えている間持つ鍵（[`save_patch`] と [`replace_settings`]）。
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -146,10 +148,12 @@ impl Default for ClipboardHistorySettings {
 pub struct HotkeyRuleSetting {
     /// 使うか（false なら一時的に止めておける）。
     pub enabled: bool,
-    /// 起動するキーの組み合わせ（例 `"Ctrl+Alt+V"`）。
+    /// きっかけ（例 `"Ctrl+Alt+V"`、`"RCtrl"`、`"Ctrl+WheelUp"`、`"DoubleShift"`、`"TypedEnd:btw"`）。
+    /// 書き方は [`crate::hotkey_rules::Trigger::parse`] を参照。名前は以前のまま `hotkey`。
     pub hotkey: String,
     /// 動作の種類（`"send_keys"` / `"type_text"` / `"run"` / `"paste_plain"` /
-    /// `"toggle_topmost"` / `"block"`）。
+    /// `"toggle_topmost"` / `"block"` / `"macro"` / `"remap_key"` など。
+    /// [`crate::hotkey_rules::ACTIONS`] を参照）。
     pub action: String,
     /// 動作の内容（送るキー・入力する文字・開くプログラムなど）。
     pub value: String,
@@ -160,6 +164,18 @@ pub struct HotkeyRuleSetting {
     /// 「文字を入力する」の入れ方。`"paste"`（クリップボードを使って一度に貼り付ける。既定）か
     /// `"keys"`（1 文字ずつキー入力として送る）。ほかの動作では使わない。
     pub input: String,
+    /// 割り当ての名前（一覧に出す。空なら、きっかけと動作から説明を作る）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// メモ（利用者が自由に書く。動作には使わない）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub memo: String,
+    /// 除くアプリ（プロセス名）。ここにあるアプリでは、`apps` に関係なく効かない。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_apps: Vec<String>,
+    /// マクロの手順（動作が `"macro"` のときだけ使う）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<MacroStepSetting>,
 }
 
 impl Default for HotkeyRuleSetting {
@@ -172,6 +188,10 @@ impl Default for HotkeyRuleSetting {
             args: String::new(),
             apps: Vec::new(),
             input: "paste".to_string(),
+            name: String::new(),
+            memo: String::new(),
+            exclude_apps: Vec::new(),
+            steps: Vec::new(),
         }
     }
 }
@@ -1438,6 +1458,39 @@ mod tests {
         assert_eq!(s.hotkeys[2].action, "そんな動作は無い");
         // 入れ方を書かなければ、まとめて貼り付ける
         assert_eq!(s.hotkeys[0].input, "paste");
+        // 名前・メモ・除くアプリ・手順は、書かなければ空
+        assert!(s.hotkeys[0].name.is_empty() && s.hotkeys[0].memo.is_empty());
+        assert!(s.hotkeys[0].exclude_apps.is_empty() && s.hotkeys[0].steps.is_empty());
+    }
+
+    #[test]
+    fn hotkey_rule_new_fields() {
+        // 以前の割り当ては、書き出しても新しい欄を増やさない（以前の版でも読める）。
+        let old = HotkeyRuleSetting {
+            hotkey: "Ctrl+Alt+V".into(),
+            action: "paste_plain".into(),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&old).unwrap();
+        assert_eq!(
+            text,
+            r#"{"enabled":true,"hotkey":"Ctrl+Alt+V","action":"paste_plain","value":"","args":"","apps":[],"input":"paste"}"#
+        );
+        // 新しい欄も読み書きできる
+        let rule: HotkeyRuleSetting = serde_json::from_str(
+            r#"{ "hotkey": "F13", "action": "macro", "name": "あいさつ", "memo": "メモ",
+                 "exclude_apps": ["notepad.exe"],
+                 "steps": [ {"type":"key","value":"Ctrl+A"}, {"type":"wait","ms":200} ] }"#,
+        )
+        .unwrap();
+        assert_eq!(rule.name, "あいさつ");
+        assert_eq!(rule.memo, "メモ");
+        assert_eq!(rule.exclude_apps, ["notepad.exe"]);
+        assert_eq!(rule.steps.len(), 2);
+        assert_eq!(rule.steps[0].r#type, "key");
+        assert_eq!(rule.steps[1].ms, 200);
+        let back: HotkeyRuleSetting = serde_json::from_str(&serde_json::to_string(&rule).unwrap()).unwrap();
+        assert_eq!(back, rule);
     }
 
     #[test]

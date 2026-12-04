@@ -55,6 +55,7 @@ mod http;
 mod ime_indicator;
 mod ime_logic;
 mod keyboard;
+mod macros;
 mod ocr;
 mod png;
 mod process_picker;
