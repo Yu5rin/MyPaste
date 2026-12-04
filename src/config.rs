@@ -173,9 +173,94 @@ pub struct HotkeyRuleSetting {
     /// 除くアプリ（プロセス名）。ここにあるアプリでは、`apps` に関係なく効かない。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_apps: Vec<String>,
-    /// マクロの手順（動作が `"macro"` のときだけ使う）。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// マクロの手順（動作が `"macro"` のときだけ使う）。読めない手順があっても、割り当てごと
+    /// 捨てないよう 1 つずつ読む（[`lenient_steps`]）。
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_steps")]
     pub steps: Vec<MacroStepSetting>,
+}
+
+/// マクロの手順の並びを読む。数値の欄が `1.0` や `"2"` のように書かれていても読み、それでも読めない
+/// 欄がある手順は、種類を空にして残す（画面で［誤りあり］と出て、直せるように）。1 つの手順が
+/// 読めないだけで、割り当て全体が読み飛ばされ、次の保存で消えてしまわないようにするため。
+/// 配列でなければ空にする。
+fn lenient_steps<'de, D>(deserializer: D) -> Result<Vec<MacroStepSetting>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items.iter().map(step_from_value).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// 手順 1 つを、欄ごとにゆるく読む（[`lenient_steps`]）。
+fn step_from_value(value: &serde_json::Value) -> MacroStepSetting {
+    if let Ok(step) = serde_json::from_value::<MacroStepSetting>(value.clone()) {
+        return step;
+    }
+    let Some(object) = value.as_object() else {
+        return MacroStepSetting::default();
+    };
+    let mut ok = true;
+    let mut text = |key: &str| -> String {
+        match object.get(key) {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => {
+                ok = false;
+                String::new()
+            }
+        }
+    };
+    let mut step = MacroStepSetting {
+        r#type: text("type"),
+        value: text("value"),
+        args: text("args"),
+        input: text("input"),
+        button: text("button"),
+        mods: text("mods"),
+        mode: text("mode"),
+        ..MacroStepSetting::default()
+    };
+    let mut number = |key: &str, min: i64, max: i64| -> i64 {
+        match object.get(key) {
+            None | Some(serde_json::Value::Null) => 0,
+            Some(v) => match lenient_integer(v).filter(|n| (min..=max).contains(n)) {
+                Some(n) => n,
+                None => {
+                    ok = false;
+                    0
+                }
+            },
+        }
+    };
+    let (u_min, u_max) = (0, i64::from(u32::MAX));
+    let (i_min, i_max) = (i64::from(i32::MIN), i64::from(i32::MAX));
+    // 範囲は確かめてあるので、変換は失敗しない。
+    step.count = number("count", u_min, u_max) as u32;
+    step.hold_ms = number("hold_ms", u_min, u_max) as u32;
+    step.ms = number("ms", u_min, u_max) as u32;
+    step.x = number("x", i_min, i_max) as i32;
+    step.y = number("y", i_min, i_max) as i32;
+    step.amount = number("amount", i_min, i_max) as i32;
+    if !ok {
+        // 読めない欄を 0 や空にしたまま使うと別の動きになるので、使えない手順にする。
+        step.r#type = String::new();
+    }
+    step
+}
+
+/// 整数として読む（`3`・`3.0`・`"3"`）。小数部のある数や、数でない値は `None`。
+fn lenient_integer(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| {
+            let f = n.as_f64()?;
+            (f.fract() == 0.0 && f.abs() < 1e15).then_some(f as i64)
+        }),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
 }
 
 impl Default for HotkeyRuleSetting {
@@ -1461,6 +1546,48 @@ mod tests {
         // 名前・メモ・除くアプリ・手順は、書かなければ空
         assert!(s.hotkeys[0].name.is_empty() && s.hotkeys[0].memo.is_empty());
         assert!(s.hotkeys[0].exclude_apps.is_empty() && s.hotkeys[0].steps.is_empty());
+    }
+
+    #[test]
+    fn macro_steps_read_leniently() {
+        let s: Settings = serde_json::from_str(
+            r#"{ "hotkeys": [
+                { "hotkey": "F9", "action": "macro", "steps": [
+                    { "type": "wait", "ms": 1.0 },
+                    { "type": "loop_start", "count": "2" },
+                    { "type": "move", "x": -1.0, "y": 5 },
+                    { "type": "loop_end" },
+                    { "type": "wait", "ms": 1.5 },
+                    { "type": "wheel", "amount": "たくさん" },
+                    { "type": "wait", "ms": -3 },
+                    { "type": "move", "x": 1e12 },
+                    "手順ではない"
+                ] },
+                { "hotkey": "F10", "action": "macro", "steps": "配列ではない" }
+            ] }"#,
+        )
+        .unwrap();
+        // 1 つの手順が読めなくても、割り当ては残る
+        assert_eq!(s.hotkeys.len(), 2);
+        let steps = &s.hotkeys[0].steps;
+        assert_eq!(steps.len(), 9);
+        assert_eq!((steps[0].r#type.as_str(), steps[0].ms), ("wait", 1));
+        assert_eq!((steps[1].r#type.as_str(), steps[1].count), ("loop_start", 2));
+        assert_eq!((steps[2].r#type.as_str(), steps[2].x, steps[2].y), ("move", -1, 5));
+        assert_eq!(steps[3].r#type, "loop_end");
+        // 読めない欄のある手順は、種類を空にして残す（画面で誤りとして出る）
+        for step in &steps[4..] {
+            assert!(step.r#type.is_empty(), "{step:?}");
+        }
+        assert!(crate::macros::compile_steps(steps).is_err());
+        assert!(s.hotkeys[1].steps.is_empty());
+        // 読み込む（書き出したファイル）でも同じ
+        let imported = hotkeys_from_json(
+            r#"[{ "hotkey": "F9", "action": "macro", "steps": [{ "type": "wait", "ms": "x" }] }]"#,
+        )
+        .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].steps[0].r#type.is_empty());
     }
 
     #[test]

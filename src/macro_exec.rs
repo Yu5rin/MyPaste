@@ -55,6 +55,8 @@ enum Stop {
     Hung,
     /// 実行した手順の数が上限を超えた。
     TooManySteps,
+    /// テスト実行で、始める時に前面がこのアプリ自身の画面だった（入力が編集画面に届いてしまう）。
+    OwnWindow,
 }
 
 impl Stop {
@@ -65,6 +67,7 @@ impl Stop {
             Stop::TimeUp => "時間の上限を超えました",
             Stop::Hung => "前面のアプリが応答しません",
             Stop::TooManySteps => "実行する手順の数の上限を超えました",
+            Stop::OwnWindow => "前面がこのアプリの画面のため、始めませんでした（入力先を選んでから待つ）",
         }
     }
 
@@ -74,6 +77,7 @@ impl Stop {
             Stop::Cancelled | Stop::TooManySteps => "中止",
             Stop::TimeUp => "時間切れ",
             Stop::Hung => "応答なし",
+            Stop::OwnWindow => "入力先なし",
         }
     }
 }
@@ -110,7 +114,18 @@ unsafe fn run_with_delay(steps: &[Step], held: &Hotkey, delay: Duration) {
         deadline: started + delay + Duration::from_millis(macros::RUN_TIME_LIMIT_MS),
         saved_cursor: None,
     };
-    let result = runner.wait_ms(delay.as_millis() as u32).and_then(|()| runner.run_all(steps));
+    let result = runner
+        .wait_ms(delay.as_millis() as u32)
+        .and_then(|()| {
+            // テスト実行で、入力先を選ばずに待つと、手順の入力が編集画面そのものに届いてしまう
+            // （Enter でボタンが押される、文字が画面のショートカットになる など）。そのときは始めない。
+            if !delay.is_zero() && actions::foreground_is_own() {
+                Err(Stop::OwnWindow)
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| runner.run_all(steps));
     RUNNING.store(false, Ordering::SeqCst);
     CANCEL.store(false, Ordering::SeqCst);
 
@@ -319,8 +334,9 @@ impl Runner {
                 }
             }
         }
-        if mods.alt || mods.win {
-            // Alt・Win を離したときに、メニューやスタートが開かないように。
+        if mods.alt || mods.win || (mods.ctrl && mods.shift) {
+            // Alt・Win を離したときに、メニューやスタートが開かないように。Ctrl+Shift だけを押して
+            // 離すと、入力方式の切り替えになることがあるので、そのときも同じようにする。
             sendinput::tap_mask();
         }
         mouse_input::modifiers_up(mods);

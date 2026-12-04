@@ -11,6 +11,7 @@
 //! 操作できない）。手順の解釈と検証、一覧の作り方は [`crate::macros`] にある。
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -25,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetDlgItem, GetMessageW, GetWindowRect, IsDialogMessageW, IsWindow, KillTimer,
-    MessageBoxW, PostQuitMessage, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenuEx,
+    MessageBoxW, PostMessageW, PostQuitMessage, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenuEx,
     TranslateMessage, IDCANCEL, IDOK, MB_ICONINFORMATION, MB_ICONWARNING, MB_OKCANCEL,
     MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
@@ -349,6 +350,29 @@ struct Context {
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+}
+
+/// 操作を記録している（始める前の待ちを含む）編集画面。0 は記録していない。
+/// ほかのスレッド（トレイ）から記録を終えるために使う（[`stop_recording`]）。
+static RECORDING_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// 操作を記録している最中なら、記録を終えるよう知らせる（トレイから「キー割り当ての編集」を
+/// 開いたとき。記録の間は画面が隠れていて、Pause キーの無いキーボードでは止められないため）。
+/// 知らせたら真。
+pub fn stop_recording() -> bool {
+    let window = RECORDING_WINDOW.load(Ordering::SeqCst);
+    if window == 0 {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            HWND(window as *mut core::ffi::c_void),
+            WM_APP_RECORDED,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut Context) -> R) -> Option<R> {
@@ -786,7 +810,7 @@ unsafe fn on_test(hwnd: HWND) {
     set_text(
         hwnd,
         ID_RUN_HINT,
-        "2 秒後に実行します。入力先をクリックしてください（Esc で止まります）。",
+        "2 秒後に実行。入力先をクリックしてください（この画面のままなら実行しません。Esc で中止）。",
     );
 }
 
@@ -843,7 +867,8 @@ unsafe fn on_record(hwnd: HWND) {
     }
     let text = ui::wide(
         "記録を始めると、このウィンドウを隠します。そのあと行った操作（キー・クリック）を覚えます。\n\
-         終わるときは Pause キーを押してください（最長 120 秒）。\n\n\
+         終わるときは Pause キーを押してください（最長 120 秒）。Pause キーが無いときは、\
+         トレイのメニューから「キー割り当ての編集」を開くと終わります。\n\n\
          記録した手順は、一覧で選んでいる手順の下に入れます。",
     );
     let answer = MessageBoxW(
@@ -861,6 +886,7 @@ unsafe fn on_record(hwnd: HWND) {
     }) else {
         return;
     };
+    RECORDING_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
     let _ = ShowWindow(hwnd, SW_HIDE);
     let _ = ShowWindow(owner, SW_HIDE);
     SetTimer(hwnd, TIMER_RECORD_START, RECORD_START_DELAY_MS, None);
@@ -883,7 +909,9 @@ unsafe fn start_recording(hwnd: HWND) {
 
 /// 記録を終え、画面を戻して、覚えた操作を手順にして入れる。
 unsafe fn finish_recording(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_RECORD_START);
     let _ = KillTimer(hwnd, TIMER_RECORD_GUARD);
+    RECORDING_WINDOW.store(0, Ordering::SeqCst);
     let Some(owner) = with(|ctx| {
         let was = ctx.recording;
         ctx.recording = false;
@@ -906,10 +934,14 @@ unsafe fn finish_recording(hwnd: HWND) {
         include_positions: is_checked(hwnd, ID_REC_POS),
         ..RecordOptions::default()
     };
-    let recorded: Vec<MacroStepSetting> = macros::events_to_steps(&events, options)
-        .iter()
-        .map(Step::to_setting)
-        .collect();
+    let mut steps = macros::events_to_steps(&events, options);
+    // 待ち時間の合計には上限があるので、今の手順の分と合わせて収まるよう、記録した待ちを縮める
+    // （そのままでは、テスト実行も OK も断られてしまう）。
+    let existing = with(|ctx| macros::compile_steps(&ctx.steps).map(|s| macros::total_wait_ms(&s)))
+        .and_then(Result::ok)
+        .unwrap_or(0);
+    let shrunk = macros::fit_waits(&mut steps, macros::MAX_TOTAL_MS.saturating_sub(existing));
+    let recorded: Vec<MacroStepSetting> = steps.iter().map(Step::to_setting).collect();
     if recorded.is_empty() {
         show_message(hwnd, "操作が記録されませんでした。", MB_ICONINFORMATION);
         return;
@@ -928,6 +960,12 @@ unsafe fn finish_recording(hwnd: HWND) {
         message.push_str(&format!(
             "\n手順は {MAX_STEPS} 個までのため、残りの {} 個は加えていません。",
             total - added
+        ));
+    }
+    if shrunk {
+        message.push_str(&format!(
+            "\n待ち時間の合計は {} 秒までのため、記録した待ち時間を同じ割合で縮めました。",
+            macros::format_seconds(macros::MAX_TOTAL_MS)
         ));
     }
     show_message(hwnd, &message, MB_ICONINFORMATION);
@@ -1029,6 +1067,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = KillTimer(hwnd, TIMER_RECORD_START);
             let _ = KillTimer(hwnd, TIMER_RECORD_GUARD);
             let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
+            let _ = RECORDING_WINDOW.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
             let recording = with(|ctx| {
                 let was = ctx.recording;
                 ctx.recording = false;

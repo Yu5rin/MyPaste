@@ -189,6 +189,8 @@ const MAX_ERASE: usize = 256;
 static QUEUE: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 /// 実行スレッドの見えないウィンドウ（依頼の知らせ先）。0 は未作成。
 static WORKER_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// 実行スレッドが依頼を実行している最中か（[`BUSY`] と同じ。フックのスレッドからも読めるように）。
+static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 依頼が積まれたことを、実行スレッドの見えないウィンドウへ知らせるメッセージ。
 const WM_APP_REQUEST: u32 = WM_APP + 1;
@@ -228,6 +230,9 @@ impl Worker {
 
     fn shutdown(&mut self) {
         if let Some(thread) = self.thread.take() {
+            // 実行中のマクロと積まれた依頼を止める（終了の知らせのあとは待ちが素通りになり、
+            // 残りの手順が待ちなしで一気に実行されてしまうため）。
+            cancel_all();
             if self.thread_id != 0 {
                 unsafe {
                     let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -295,7 +300,8 @@ pub fn start() -> Worker {
 /// 画面を閉じて入力先を選ぶ時間を取るため、少し待ってから始め、始まる前にお知らせを出す。
 #[allow(dead_code)] // キー割り当て画面から使う
 pub fn run_macro_test(steps: Vec<crate::macros::Step>) {
-    if WORKER_WINDOW.load(Ordering::SeqCst) == 0 {
+    // 実行中のマクロがあれば積まない（`Esc` で止めても、続けて始まってしまうため）。
+    if WORKER_WINDOW.load(Ordering::SeqCst) == 0 || macro_exec::is_running() {
         return;
     }
     ime_indicator::notify("2秒後");
@@ -309,7 +315,13 @@ pub fn run_macro_test(steps: Vec<crate::macros::Step>) {
 /// 印を付けるだけで、待つことはない。
 #[allow(dead_code)] // キーボードフックから使う
 pub fn cancel_macro() {
+    cancel_all();
+}
+
+/// 実行中のマクロを止め、積まれている依頼も捨てる（`Esc` と終了のとき）。
+fn cancel_all() {
     macro_exec::cancel();
+    QUEUE.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
 /// マクロを実行している最中か（キーボードフックが、`Esc` で止める対象かを知るために使う）。
@@ -322,16 +334,40 @@ pub fn macro_running() -> bool {
 /// 文字の置き換え（`Typed:` のきっかけ）の動作の実行を依頼する。打った略語を `erase` 文字ぶん
 /// Backspace で消してから `action` を実行し、`resend` があれば（区切りのキーを握りつぶしていた
 /// ときに）最後にそのキーを打ち直す。キーボードフックから呼ぶ。すぐに戻る。
+///
+/// 実行スレッドが別の動作の途中（マクロの実行や貼り付けの待ち）なら、依頼しない。後回しにすると、
+/// その間に打った別の文字を Backspace で消してしまうため。そのとき、握りつぶした区切りのキーは
+/// その場で打ち直す（打った文字が消えないように）。依頼したら真。
 #[allow(dead_code)] // キーボードフックから使う
-pub fn dispatch_typed(action: Action, erase: usize, resend: Option<Hotkey>) {
-    if WORKER_WINDOW.load(Ordering::SeqCst) == 0 || history_window::is_open() {
-        return;
+pub fn dispatch_typed(action: Action, erase: usize, resend: Option<Hotkey>) -> bool {
+    if WORKER_WINDOW.load(Ordering::SeqCst) == 0 || history_window::is_open() || worker_busy() {
+        if let Some(key) = resend {
+            sendinput::send_key_sequence(&Hotkey::NONE, &[key]);
+        }
+        return false;
     }
+    // 最後の文字が Shift つき（大文字や `!`）だと、Shift はまだ押されている。押したままだと
+    // Backspace や貼り付けの Ctrl+V に Shift が乗るので、実行の前に離す（あとで押し直す）。
+    let shift = unsafe { (GetAsyncKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
     enqueue(Request {
         erase,
         resend,
-        ..Request::new(action, Hotkey::NONE)
+        ..Request::new(
+            action,
+            Hotkey {
+                shift,
+                ..Hotkey::NONE
+            },
+        )
     });
+    true
+}
+
+/// 実行スレッドが動作の途中か、実行を待っている依頼があるか。
+fn worker_busy() -> bool {
+    WORKER_BUSY.load(Ordering::SeqCst)
+        || macro_exec::is_running()
+        || !QUEUE.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
 }
 
 /// 依頼を積み、実行スレッドを起こす。
@@ -347,6 +383,11 @@ fn enqueue(request: Request) {
 pub fn dispatch(action: Action, held: Hotkey) {
     let window = WORKER_WINDOW.load(Ordering::SeqCst);
     if window == 0 {
+        return;
+    }
+    if macro_exec::is_running() {
+        // マクロの実行中に押された割り当ては捨てる（積むと、`Esc` で止めても次が始まってしまう）。
+        log::debug!("キー割り当て: マクロの実行中のため、実行しません");
         return;
     }
     if action == Action::ClipboardHistory && history_window::is_open() {
@@ -816,6 +857,7 @@ unsafe fn run_queued_requests() {
         return;
     }
     BUSY.with(|b| b.set(true));
+    WORKER_BUSY.store(true, Ordering::SeqCst);
     loop {
         let request = QUEUE.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
         match request {
@@ -826,6 +868,7 @@ unsafe fn run_queued_requests() {
             None => break,
         }
     }
+    WORKER_BUSY.store(false, Ordering::SeqCst);
     BUSY.with(|b| b.set(false));
 }
 
@@ -845,7 +888,8 @@ unsafe fn execute(request: Request) {
             vk: 0x08,
             ..Hotkey::NONE
         };
-        sendinput::send_key_sequence(&Hotkey::NONE, &vec![backspace; erase]);
+        // きっかけで押されたままの修飾キー（Shift）は、先に離す（Shift+Backspace にならないように）。
+        sendinput::send_key_sequence(&held, &vec![backspace; erase]);
     }
     match action {
         Action::Macro(steps) if test => {
@@ -1582,6 +1626,17 @@ unsafe fn offer_image(dib: Vec<u8>) -> Result<(), String> {
     result
 }
 
+/// 前面のウィンドウが、このアプリ自身の画面か（マクロのテスト実行で、入力先を選ばずに待ったとき）。
+pub(crate) unsafe fn foreground_is_own() -> bool {
+    let window = GetForegroundWindow();
+    if window.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    pid == GetCurrentProcessId()
+}
+
 /// 前面のウィンドウが、メッセージに応答していないか。
 pub(crate) unsafe fn foreground_is_hung() -> bool {
     let window = GetForegroundWindow();
@@ -1647,6 +1702,8 @@ pub(crate) unsafe fn pump_messages_until(timeout: Duration, done: impl Fn() -> b
             || PeekMessageW(&mut msg, None, WM_APP_REQUEST + 1, u32::MAX, PM_REMOVE).as_bool()
         {
             if msg.message == WM_QUIT {
+                // 終了するので、実行中のマクロも止める（以後の待ちは素通りになるため）。
+                cancel_all();
                 PostQuitMessage(msg.wParam.0 as i32);
                 return done();
             }

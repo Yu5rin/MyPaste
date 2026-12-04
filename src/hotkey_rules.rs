@@ -79,6 +79,18 @@ impl ModSides {
             && self.win.overlaps(other.win)
     }
 
+    /// 組み合わせ `flags` に含む修飾キーの左右だけを残す（含まない修飾キーは左右どちらでもよい）。
+    /// 画面で修飾キーのチェックを外したときに、その左右の指定を残さないために使う。
+    pub fn restricted_to(&self, flags: &Hotkey) -> ModSides {
+        let keep = |on: bool, side: Side| if on { side } else { Side::Any };
+        ModSides {
+            ctrl: keep(flags.ctrl, self.ctrl),
+            shift: keep(flags.shift, self.shift),
+            alt: keep(flags.alt, self.alt),
+            win: keep(flags.win, self.win),
+        }
+    }
+
     /// 組み合わせに含まない修飾キーに、左右を指定していないか。
     fn fits(&self, flags: &Hotkey) -> bool {
         (flags.ctrl || self.ctrl == Side::Any)
@@ -442,7 +454,9 @@ impl Trigger {
     ///   （左右どちらでもよいは、左だけ・右だけの両方と重なる）。
     /// - 修飾キーだけ: 同じ修飾キーで、左右の指定が重なる。
     /// - 2 回押し: 同じ修飾キー。修飾キーだけ（左右どちらでも）とも重なる（1 回目で当てはまる）。
-    /// - 文字の入力: 片方の文字が、もう片方の文字の終わりと同じ（同じ文字を含む）。
+    /// - 文字の入力: 片方の文字が、もう片方の文字の終わりと同じ（同じ文字を含む）。片方がすぐに
+    ///   入れる（`Typed:`）なら、もう片方の途中に含まれるだけでも重なる（打っている途中で先に当て
+    ///   はまり、打った文字の覚えを消すので、もう片方は使われない。例 `Typed:ab` と `Typed:abc`）。
     pub fn conflicts_with(&self, other: &Trigger) -> bool {
         match (self, other) {
             (
@@ -473,8 +487,22 @@ impl Trigger {
             (Trigger::Double(a), Trigger::Double(b)) => a == b,
             (Trigger::Double(key), Trigger::ModifierAlone { vk })
             | (Trigger::ModifierAlone { vk }, Trigger::Double(key)) => key.matches(*vk),
-            (Trigger::Typed { text: a, .. }, Trigger::Typed { text: b, .. }) => {
-                !a.is_empty() && !b.is_empty() && (a.ends_with(b.as_str()) || b.ends_with(a.as_str()))
+            (
+                Trigger::Typed {
+                    text: a,
+                    on_terminator: end_a,
+                },
+                Trigger::Typed {
+                    text: b,
+                    on_terminator: end_b,
+                },
+            ) => {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && (a.ends_with(b.as_str())
+                        || b.ends_with(a.as_str())
+                        || (!end_a && b.contains(a.as_str()))
+                        || (!end_b && a.contains(b.as_str())))
             }
             _ => false,
         }
@@ -1131,6 +1159,17 @@ pub fn find_key_in_rules(settings: &[HotkeyRuleSetting], hotkey: Hotkey) -> Opti
         .map(|(i, _)| i + 1)
 }
 
+/// 有効で読めるキー割り当てのうち、`key` の 2 回押しをきっかけに使っているものの番号（1 から）を
+/// 返す（クリップボードの履歴を 2 回押しで出すときは、履歴が先に効くので使われない）。
+pub fn find_double_in_rules(settings: &[HotkeyRuleSetting], key: DoubleKey) -> Option<usize> {
+    settings
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.enabled)
+        .find(|(_, s)| Rule::from_setting(s).is_ok_and(|r| r.trigger == Trigger::Double(key)))
+        .map(|(i, _)| i + 1)
+}
+
 /// 同じきっかけで同じアプリに効く割り当てがあれば、その説明を返す。
 ///
 /// `remap` は値貼り付けのキーと対象アプリ（こちらが先に効くので、重なるとキー割り当ては効かない。
@@ -1603,12 +1642,62 @@ mod tests {
         assert!(c("Typed:btw", "Typed:btw"));
         assert!(c("Typed:btw", "TypedEnd:abtw"));
         assert!(!c("Typed:btw", "Typed:btx"));
-        assert!(!c("Typed:btw", "Typed:bt"));
         assert!(!c("Typed:BTW", "Typed:btw"));
+        // すぐに入れるほうが、もう片方の途中に含まれる（打っている途中で先に当てはまる）
+        assert!(c("Typed:btw", "Typed:bt"));
+        assert!(c("Typed:ab", "Typed:abc"));
+        assert!(c("Typed:ab", "TypedEnd:abx"));
+        assert!(c("Typed:b", "TypedEnd:abc"));
+        // 区切りで入れるもの同士は、終わりが同じときだけ
+        assert!(!c("TypedEnd:ab", "TypedEnd:abc"));
+        assert!(c("TypedEnd:bc", "TypedEnd:abc"));
+        // 区切りで入れるほうが短くても、すぐに入れるほうを先に打ち終えるので重ならない
+        assert!(!c("TypedEnd:ab", "Typed:abc"));
         // 種類が違えば重ならない
         assert!(!c("Ctrl+A", "Typed:ctrla"));
         assert!(!c("F1", "MouseX1"));
         assert!(!c("Ctrl+Space", "Ctrl"));
+    }
+
+    #[test]
+    fn finds_double_tap_rules() {
+        let rule = |hotkey: &str, enabled: bool| HotkeyRuleSetting {
+            hotkey: hotkey.into(),
+            action: "paste_plain".into(),
+            enabled,
+            ..Default::default()
+        };
+        let rules = [
+            rule("DoubleCtrl", false),
+            rule("Ctrl", true),
+            rule("DoubleShift", true),
+            rule("DoubleCtrl", true),
+        ];
+        assert_eq!(find_double_in_rules(&rules, Modifier::Ctrl), Some(4));
+        assert_eq!(find_double_in_rules(&rules, Modifier::Shift), Some(3));
+        assert_eq!(find_double_in_rules(&rules, Modifier::Alt), None);
+    }
+
+    #[test]
+    fn mod_sides_restricted_to_checked_modifiers() {
+        let sides = ModSides {
+            ctrl: Side::Right,
+            shift: Side::Left,
+            ..ModSides::ANY
+        };
+        let flags = Hotkey {
+            ctrl: true,
+            ..Hotkey::NONE
+        };
+        assert_eq!(
+            sides.restricted_to(&flags),
+            ModSides {
+                ctrl: Side::Right,
+                ..ModSides::ANY
+            }
+        );
+        assert_eq!(sides.restricted_to(&Hotkey::NONE), ModSides::ANY);
+        assert!(sides.restricted_to(&flags).fits(&flags));
     }
 
     // --- 新しい動作と割り当ての情報 ---

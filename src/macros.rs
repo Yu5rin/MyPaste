@@ -351,7 +351,9 @@ impl Step {
                         )
                     })?
                 };
-                if setting.x.abs() > MAX_COORD || setting.y.abs() > MAX_COORD {
+                // abs() は i32::MIN で溢れるので、符号なしで比べる。
+                let limit = MAX_COORD.unsigned_abs();
+                if setting.x.unsigned_abs() > limit || setting.y.unsigned_abs() > limit {
                     return Err(format!("位置は -{MAX_COORD}〜{MAX_COORD} の範囲で書いてください"));
                 }
                 if mode == MoveMode::Relative && setting.x == 0 && setting.y == 0 {
@@ -367,7 +369,7 @@ impl Step {
                 if setting.amount == 0 {
                     return Err("ホイールを回す量を書いてください（上へは正の数、下へは負の数）".into());
                 }
-                if setting.amount.abs() > MAX_WHEEL {
+                if setting.amount.unsigned_abs() > MAX_WHEEL.unsigned_abs() {
                     return Err(format!("ホイールを回す量は {MAX_WHEEL} 目盛りまでにしてください"));
                 }
                 Step::Wheel {
@@ -1107,6 +1109,54 @@ pub fn events_to_steps(events: &[RecordedEvent], options: RecordOptions) -> Vec<
     }
     flush(&mut run, &mut steps);
     steps
+}
+
+/// 記録した手順の待ち時間（「待つ」と押したままの時間）の合計が `budget` ミリ秒に収まるよう、
+/// 同じ割合で縮める（記録は最長 120 秒なので、そのままでは [`MAX_TOTAL_MS`] を超えることがある）。
+/// 「待つ」から縮め、それでも足りなければ「待つ」を除いて押したままの時間を縮める。
+/// 0 になった「待つ」は除く。くり返しの無い並び（記録したもの）に使う。縮めたら真。
+// 操作の記録（画面の担当）で使う。
+#[allow(dead_code)]
+pub fn fit_waits(steps: &mut Vec<Step>, budget: u64) -> bool {
+    let holds: u64 = steps
+        .iter()
+        .filter(|s| !matches!(s, Step::Wait { .. }))
+        .map(Step::wait_ms)
+        .sum();
+    let waits: u64 = steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Wait { ms } => Some(u64::from(*ms)),
+            _ => None,
+        })
+        .sum();
+    if holds.saturating_add(waits) <= budget {
+        return false;
+    }
+    // 切り捨てで縮めるので、合計は必ず上限以下になる。
+    let scale = |value: u32, part: u64, total: u64| -> u32 {
+        (u128::from(value) * u128::from(part) / u128::from(total.max(1))) as u32
+    };
+    if holds > budget {
+        steps.retain(|s| !matches!(s, Step::Wait { .. }));
+        for step in steps.iter_mut() {
+            match step {
+                Step::Key { hold_ms, .. } | Step::Click { hold_ms, .. } => {
+                    *hold_ms = scale(*hold_ms, budget, holds);
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let room = budget - holds;
+        for step in steps.iter_mut() {
+            if let Step::Wait { ms } = step {
+                *ms = scale(*ms, room, waits);
+            }
+        }
+        steps.retain(|s| !matches!(s, Step::Wait { ms: 0 }));
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1912,6 +1962,65 @@ mod exec_tests {
 
     fn wait(ms: u32) -> Step {
         Step::Wait { ms }
+    }
+
+    fn hold(ms: u32) -> Step {
+        Step::Key {
+            hotkey: Hotkey::parse("A").unwrap(),
+            hold_ms: ms,
+        }
+    }
+
+    #[test]
+    fn fit_waits_keeps_short_recordings() {
+        let mut steps = vec![wait(10_000), hold(500), wait(2_000)];
+        let before = steps.clone();
+        assert!(!fit_waits(&mut steps, MAX_TOTAL_MS));
+        assert_eq!(steps, before);
+    }
+
+    #[test]
+    fn fit_waits_shrinks_waits_to_the_budget() {
+        // 90 秒ぶんの待ちと、1 秒の押したまま
+        let mut steps: Vec<Step> = (0..9).flat_map(|_| [wait(10_000), hold(0)]).collect();
+        steps.push(hold(1_000));
+        assert!(fit_waits(&mut steps, MAX_TOTAL_MS));
+        assert!(total_wait_ms(&steps) <= MAX_TOTAL_MS);
+        assert!(validate_steps(&steps).is_ok());
+        // 押したままの時間はそのまま、待ちは同じ割合で縮む
+        assert_eq!(steps.last(), Some(&hold(1_000)));
+        assert!(steps.iter().all(|s| *s != wait(10_000)));
+        assert_eq!(steps.iter().filter(|s| matches!(s, Step::Wait { .. })).count(), 9);
+    }
+
+    #[test]
+    fn fit_waits_drops_waits_when_holds_alone_are_too_long() {
+        let mut steps = vec![wait(5_000), hold(8_000), wait(1), hold(4_000)];
+        assert!(fit_waits(&mut steps, 6_000));
+        assert_eq!(steps, vec![hold(4_000), hold(2_000)]);
+        // 縮めて 0 になった待ちは除く
+        let mut steps = vec![wait(1), wait(10_000)];
+        assert!(fit_waits(&mut steps, 5_000));
+        assert_eq!(steps, vec![wait(4_999)]);
+    }
+
+    #[test]
+    fn huge_negative_numbers_do_not_overflow() {
+        let mut setting = MacroStepSetting {
+            r#type: "move".into(),
+            x: i32::MIN,
+            y: 1,
+            ..Default::default()
+        };
+        assert!(Step::from_setting(&setting).is_err());
+        setting.x = -MAX_COORD;
+        assert!(Step::from_setting(&setting).is_ok());
+        let wheel = MacroStepSetting {
+            r#type: "wheel".into(),
+            amount: i32::MIN,
+            ..Default::default()
+        };
+        assert!(Step::from_setting(&wheel).is_err());
     }
 
     fn walk_all(steps: &[Step]) -> Vec<Step> {

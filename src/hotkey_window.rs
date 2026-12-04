@@ -269,6 +269,12 @@ struct Context {
     steps: Vec<MacroStepSetting>,
     /// キーの入力待ちの最中なら、何を決めているか。
     capture: Option<Capture>,
+    /// 右側に出したきっかけの、修飾キーの左右の指定（欄では表せないので控えておき、きっかけの
+    /// 欄を変えたときも、チェックが残っている修飾キーの分は引き継ぐ）。
+    sides: ModSides,
+    /// 右側に出した割り当ての除くアプリ（対象アプリと両方が書かれていたとき。画面には対象アプリ
+    /// だけを出すので、控えておいて、対象アプリの範囲のまま保存するときに戻す）。
+    exclude_keep: Vec<String>,
 }
 
 thread_local! {
@@ -287,6 +293,11 @@ pub fn is_open() -> bool {
 ///
 /// `rules` は現在の割り当て。値貼り付けのキーは、保存するときに settings.json から読み直す。
 pub fn open(tx: Sender<TrayMessage>, rules: Vec<HotkeyRuleSetting>) {
+    // マクロの操作を記録している間は、画面が隠れていて使えない。トレイから開かれたら記録を終える
+    // （Pause キーの無いキーボードでも止められるように）。記録を終えると画面が戻る。
+    if macro_window::stop_recording() {
+        return;
+    }
     WINDOW.open(move || unsafe { thread_main(tx, rules) });
 }
 
@@ -317,6 +328,8 @@ unsafe fn thread_main(
             trigger_keep: (String::new(), String::new()),
             steps: Vec::new(),
             capture: None,
+            sides: ModSides::ANY,
+            exclude_keep: Vec::new(),
             rules,
             font,
             dirty: false,
@@ -406,6 +419,13 @@ unsafe fn load_editor(hwnd: HWND, rule: &HotkeyRuleSetting) {
     // 対象アプリと除くアプリは、どちらか一方だけを出す（両方あれば対象アプリ）。
     let apps = remap_logic::normalize_app_list(&rule.apps);
     let exclude = remap_logic::normalize_app_list(&rule.exclude_apps);
+    // 両方あるときは、除くアプリを控えておく（上書きしても消えないように）。
+    let exclude_keep = if apps.is_empty() { Vec::new() } else { exclude.clone() };
+    CONTEXT.with(|c| {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            ctx.exclude_keep = exclude_keep;
+        }
+    });
     let (scope, shown_apps) = if !apps.is_empty() {
         (SCOPE_ONLY, apps)
     } else if !exclude.is_empty() {
@@ -441,9 +461,11 @@ unsafe fn load_trigger(hwnd: HWND, text: &str) {
     let mut double = 0;
     let mut typed = String::new();
     let mut typed_end = false;
+    let mut sides = ModSides::ANY;
     match Trigger::parse(text) {
-        Ok(Trigger::Key { hotkey, .. }) => {
+        Ok(Trigger::Key { hotkey, sides: s }) => {
             mods = hotkey;
+            sides = s;
             key = KEYS.iter().position(|(_, vk)| *vk == hotkey.vk).unwrap_or(0);
         }
         Ok(Trigger::ModifierAlone { vk }) => {
@@ -454,9 +476,14 @@ unsafe fn load_trigger(hwnd: HWND, text: &str) {
             kind = KIND_DOUBLE;
             double = DOUBLE_KEYS.iter().position(|(_, d)| *d == k).unwrap_or(0);
         }
-        Ok(Trigger::Mouse { button, hotkey, .. }) => {
+        Ok(Trigger::Mouse {
+            button,
+            hotkey,
+            sides: s,
+        }) => {
             kind = KIND_MOUSE;
             mods = hotkey;
+            sides = s;
             mouse = MouseButtonTrigger::ALL.iter().position(|b| *b == button).unwrap_or(0);
         }
         Ok(Trigger::Typed {
@@ -480,6 +507,16 @@ unsafe fn load_trigger(hwnd: HWND, text: &str) {
     set_combo_index(hwnd, ID_DOUBLE, double);
     set_text(hwnd, ID_TYPED, &typed);
     set_checked(hwnd, ID_TYPED_END, typed_end);
+    if sides != ModSides::ANY {
+        // 左右を指定したきっかけなら「左右を区別する」を入れておく（キーを押して設定し直すときも
+        // 左右を区別する）。
+        set_checked(hwnd, ID_SIDES, true);
+    }
+    CONTEXT.with(|c| {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            ctx.sides = sides;
+        }
+    });
     update_trigger_controls(hwnd);
     let snapshot = trigger_snapshot(hwnd);
     CONTEXT.with(|c| {
@@ -520,7 +557,16 @@ unsafe fn trigger_snapshot(hwnd: HWND) -> String {
         parts.push(combo_index(hwnd, id).map_or(String::new(), |i| i.to_string()));
     }
     parts.push(get_text(hwnd, ID_TYPED));
+    // 左右を指定したきっかけでは、「左右を区別する」を外したことも、きっかけの変更として扱う。
+    if kept_sides() != ModSides::ANY {
+        parts.push(u8::from(is_checked(hwnd, ID_SIDES)).to_string());
+    }
     parts.join("\u{1f}")
+}
+
+/// 控えておいた、修飾キーの左右の指定。
+fn kept_sides() -> ModSides {
+    CONTEXT.with(|c| c.borrow().as_ref().map_or(ModSides::ANY, |ctx| ctx.sides))
 }
 
 /// きっかけの欄から、きっかけを作る（使ってよいかは確かめない）。
@@ -532,6 +578,12 @@ unsafe fn trigger_from_controls(hwnd: HWND) -> Trigger {
         win: is_checked(hwnd, ID_WIN),
         vk: 0,
     };
+    // 左右の指定は、「左右を区別する」が入っていれば、チェックが残っている修飾キーの分だけ引き継ぐ。
+    let sides = if is_checked(hwnd, ID_SIDES) {
+        kept_sides().restricted_to(&mods)
+    } else {
+        ModSides::ANY
+    };
     let pick = |id: i32, len: usize| combo_index(hwnd, id).unwrap_or(0).min(len - 1);
     match trigger_kind(hwnd) {
         KIND_MOD_ALONE => Trigger::ModifierAlone {
@@ -541,7 +593,7 @@ unsafe fn trigger_from_controls(hwnd: HWND) -> Trigger {
         KIND_MOUSE => Trigger::Mouse {
             button: MouseButtonTrigger::ALL[pick(ID_MOUSE, MouseButtonTrigger::ALL.len())],
             hotkey: mods,
-            sides: ModSides::ANY,
+            sides,
         },
         KIND_TYPED => Trigger::Typed {
             text: get_text(hwnd, ID_TYPED).trim().to_string(),
@@ -552,7 +604,7 @@ unsafe fn trigger_from_controls(hwnd: HWND) -> Trigger {
                 vk: KEYS[pick(ID_KEY, KEYS.len())].1,
                 ..mods
             },
-            sides: ModSides::ANY,
+            sides,
         },
     }
 }
@@ -570,7 +622,13 @@ unsafe fn current_trigger(hwnd: HWND) -> String {
 unsafe fn read_scope(hwnd: HWND) -> (Vec<String>, Vec<String>) {
     let apps = || remap_logic::normalize_apps([get_text(hwnd, ID_APPS).as_str()]);
     match combo_index(hwnd, ID_SCOPE) {
-        Some(SCOPE_ONLY) => (apps(), Vec::new()),
+        Some(SCOPE_ONLY) => {
+            // 対象アプリと除くアプリの両方が書かれていた割り当てなら、除くアプリも戻す。
+            let exclude = CONTEXT
+                .with(|c| c.borrow().as_ref().map(|ctx| ctx.exclude_keep.clone()))
+                .unwrap_or_default();
+            (apps(), exclude)
+        }
         Some(SCOPE_EXCEPT) => (Vec::new(), apps()),
         _ => (Vec::new(), Vec::new()),
     }
@@ -1347,6 +1405,22 @@ unsafe fn on_save(hwnd: HWND) {
             return;
         }
     }
+    // クリップボードの履歴を 2 回押しで出すときは、同じ 2 回押しの割り当ては使われない。
+    if let Some(key) = history.trigger.double_tap_key().filter(|_| history.enabled) {
+        if let Some(n) = hotkey_rules::find_double_in_rules(&rules, key) {
+            show_message(
+                hwnd,
+                &format!(
+                    "{n} 番目の割り当て（{}）は、クリップボードの履歴を出す 2 回押しと同じです。\
+                     履歴の一覧が先に出るため、この割り当ては使われません。別のきっかけにするか、\
+                     設定画面でクリップボードの履歴の出し方を変えてください。",
+                    Trigger::Double(key).format()
+                ),
+                MB_ICONWARNING,
+            );
+            return;
+        }
+    }
     // 割り当てどうしの重なりは、対象アプリを分けて使う人もいるので、止めずに確かめる。
     let overlap = (0..rules.len()).find_map(|i| {
         rules[i]
@@ -1419,6 +1493,19 @@ unsafe fn on_export(hwnd: HWND) {
 /// 「読み込む...」: 書き出したファイル（または settings.json）から割り当てを読み、今の一覧の
 /// 後ろに足すか、今の一覧と置き換える。「保存」を押すまでは使わない。
 unsafe fn on_import(hwnd: HWND) {
+    // 読み込むと右側に読み込んだ割り当てを出すので、右側の未反映の変更は捨てることになる。
+    if editor_differs(hwnd)
+        && !ui::ask_yes_no(
+            hwnd,
+            "右側で変更した内容が、まだ一覧に反映されていません。\n\
+             変更を捨てて、割り当てを読み込みますか？",
+        )
+    {
+        return;
+    }
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
     let Some(path) = ui::choose_file(hwnd, false, FILE_FILTER, "json", "") else {
         return;
     };
