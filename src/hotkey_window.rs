@@ -2,7 +2,7 @@
 //!
 //! トレイメニューの「キー割り当ての編集...」から開く。左に割り当ての一覧、右に選んだ割り当ての
 //! 内容を出す。「新規」で書き始め、内容を書いて「追加」で一覧に足し、一覧で選んで内容を
-//! 直したら「上書き」で書き換える。「OK」を押すと `settings.json` の `hotkeys` に書き込み、
+//! 直した内容は、別の行に移るときや保存のときにそのまま反映する。「保存して閉じる」を押すと `settings.json` の `hotkeys` に書き込み、
 //! メインスレッドへ [`TrayMessage::HotkeysSaved`] を送って、その場で使えるようにする
 //! （再起動は要らない）。
 //!
@@ -11,7 +11,7 @@
 //! ときは、手順を別の画面（[`crate::macro_window`]）で編集する。
 //!
 //! 「書き出す...」「読み込む...」で、割り当てをファイル（JSON）に書き出したり、ほかの PC で
-//! 書き出したものを読み込んだりできる（読み込んだものも「OK」を押すまでは使わない）。
+//! 書き出したものを読み込んだりできる（読み込んだものも「保存して閉じる」を押すまでは使わない）。
 //!
 //! 割り当ての解釈と検証は [`crate::hotkey_rules`] にあり、Linux でもテストできる。
 //! 画面の部品は設定画面と共通（[`crate::ui`]）。
@@ -23,8 +23,9 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, IsWindow, MessageBoxW, PostQuitMessage, SetForegroundWindow,
+    DefWindowProcW, DestroyWindow, GetDlgItem, IsWindow, MessageBoxW, PostQuitMessage, SetForegroundWindow,
     ShowWindow, IDCANCEL, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
     MB_ICONWARNING, MB_YESNOCANCEL, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_DPICHANGED,
@@ -46,7 +47,8 @@ use crate::ui::{
 use crate::{keyboard, macro_window, process_picker, TrayMessage};
 
 // --- コントロールの ID ---
-// 「保存」「キャンセル」は IDOK / IDCANCEL と同じ値（Enter / Esc で押せる）。
+// 「保存して閉じる」「キャンセル」は IDOK / IDCANCEL と同じ値（Esc で取りやめられる。Enter は、
+// 「保存して閉じる」にフォーカスがあるときだけ効く）。
 const ID_SAVE: i32 = 1;
 const ID_CANCEL: i32 = 2;
 const ID_LIST: i32 = 301;
@@ -92,6 +94,8 @@ const ID_EDIT_STEPS: i32 = 363;
 const ID_REMAP_CAPTURE: i32 = 364;
 /// 「割り当ての内容」の枠（見出しに、何を編集しているかを出す）。
 const ID_GROUP: i32 = 401;
+/// 下の説明（一覧が空のときは、始め方を出す）。
+const ID_NOTE: i32 = 407;
 /// キーの組み合わせの「+」。
 const ID_PLUS: i32 = 403;
 /// 「引数」の見出し。
@@ -104,7 +108,7 @@ const EN_CHANGE: u32 = 0x0300;
 
 /// 画面の中身の大きさ（96 DPI 基準）。1366×768 の画面を 125% で使っても収まる大きさにする。
 const CLIENT_W: i32 = 900;
-const CLIENT_H: i32 = 536;
+const CLIENT_H: i32 = 516;
 
 /// 対象アプリの選択肢。
 const SCOPES: [&str; 3] = ["すべてのアプリ", "指定したアプリだけ", "指定したアプリ以外"];
@@ -227,12 +231,12 @@ const ITEMS: &[Item] = &[
     // メモ
     item(409, Kind::Label, "メモ", 366, 396, 60, 24),
     item(ID_MEMO, Kind::MultiEdit, "", 430, 396, 446, 42),
-    item(ID_ADD, Kind::Button, "新しい割り当てとして追加(&A)", 354, 454, 262, 28),
-    item(ID_UPDATE, Kind::Button, "選んだ割り当てに上書き(&R)", 626, 454, 262, 28),
+    item(ID_ADD, Kind::Button, "新しい割り当てとして追加(&A)", 354, 450, 262, 28),
+    item(ID_UPDATE, Kind::Button, "選んだ割り当てに上書き(&R)", 626, 450, 262, 28),
     // 操作ボタン
-    item(407, Kind::Note, "右側で内容を決めて「追加」か「上書き」を押し、最後に「OK」を押すと保存して、すぐに使えるようになります。", 12, 490, 690, 40),
-    item(ID_SAVE, Kind::DefaultButton, "OK", 718, 496, 82, 28),
-    item(ID_CANCEL, Kind::Button, "キャンセル", 806, 496, 82, 28),
+    item(ID_NOTE, Kind::Note, "", 12, 488, 644, 22),
+    item(ID_SAVE, Kind::Button, "保存して閉じる", 664, 482, 134, 28),
+    item(ID_CANCEL, Kind::Button, "キャンセル", 806, 482, 82, 28),
 ];
 
 /// 整え方のチェック 1 つ分。
@@ -419,6 +423,13 @@ unsafe fn update_mode(hwnd: HWND) {
         None => "割り当ての内容（新規）".to_string(),
     };
     set_text(hwnd, ID_GROUP, &title);
+    let empty = CONTEXT.with(|c| c.borrow().as_ref().is_some_and(|ctx| ctx.rules.is_empty()));
+    let note = if empty {
+        "割り当てはまだありません。右側できっかけと動作を決めて「追加」を押してください。"
+    } else {
+        "一覧で選んで直した内容は、そのまま反映されます。「保存して閉じる」で使えるようになります。"
+    };
+    set_text(hwnd, ID_NOTE, note);
     ui::set_enabled(hwnd, ID_UPDATE, shown.is_some());
 }
 
@@ -572,6 +583,10 @@ unsafe fn update_trigger_controls(hwnd: HWND) {
     ui::set_visible(hwnd, ID_DOUBLE, kind == KIND_DOUBLE);
     ui::set_visible(hwnd, ID_TYPED, kind == KIND_TYPED);
     ui::set_visible(hwnd, ID_TYPED_END, kind == KIND_TYPED);
+    // キーを押して決められる種類だけに出す（左右の区別は、修飾キーのある種類だけ）。
+    let pressable = matches!(kind, KIND_KEY | KIND_MOD_ALONE | KIND_MOUSE);
+    ui::set_visible(hwnd, ID_CAPTURE, pressable);
+    ui::set_visible(hwnd, ID_SIDES, pressable);
 }
 
 /// きっかけの欄の中身を、比べられる 1 つの文字にする。
@@ -697,13 +712,12 @@ unsafe fn editor_conflict(hwnd: HWND) -> Option<usize> {
 /// 「きっかけ: ...」の行を書き直す（ほかの割り当てと重なっていれば、それも出す）。
 unsafe fn update_trigger_text(hwnd: HWND) {
     let text = current_trigger(hwnd);
-    let mut line = format!(
-        "きっかけ: {}",
-        Trigger::parse(&text).map_or(text.clone(), |t| t.describe())
-    );
-    if let Some(other) = editor_conflict(hwnd) {
-        line.push_str(&format!("　（ほかの割り当て {} と重なっています）", other + 1));
-    }
+    let shown = Trigger::parse(&text).map_or(text.clone(), |t| t.describe());
+    // 重なりは目に付くように、行の先頭に出す（長いきっかけでも切れない）。
+    let line = match editor_conflict(hwnd) {
+        Some(other) => format!("注意: 割り当て {} と重なっています（きっかけ: {shown}）", other + 1),
+        None => format!("きっかけ: {shown}"),
+    };
     set_text(hwnd, ID_TRIGGER_TEXT, &line);
 }
 
@@ -1045,7 +1059,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 (ID_EXPORT, BN_CLICKED) => on_export(hwnd),
                 (ID_IMPORT, BN_CLICKED) => on_import(hwnd),
                 (ID_PICK_APP, BN_CLICKED) => on_pick_app(hwnd),
-                (ID_SAVE, BN_CLICKED) => on_save(hwnd),
+                // 入力欄や一覧で Enter を押しただけでは、保存して閉じない（IsDialogMessage は
+                // 既定のボタンが無いと IDOK を送ってくる）。マウスで押すとボタンにフォーカスが移る。
+                (ID_SAVE, BN_CLICKED) => {
+                    if GetDlgItem(hwnd, ID_SAVE).is_ok_and(|button| GetFocus() == button) {
+                        on_save(hwnd);
+                    }
+                }
                 (ID_CANCEL, BN_CLICKED) => on_close(hwnd),
                 _ => {}
             }
@@ -1090,18 +1110,60 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
+/// 別の操作に移る前に、右側の変更を片付ける。編集中の割り当ては、そのまま一覧に反映する。
+/// 反映できないとき（入力の誤り）と、まだ追加していない新しい割り当ては、捨てて進むかを尋ねる。
+/// 進んでよければ `true`。一覧の選択は変えない。
+unsafe fn apply_editor(hwnd: HWND) -> bool {
+    if !editor_differs(hwnd) {
+        return true;
+    }
+    let shown = CONTEXT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|ctx| ctx.shown.filter(|i| *i < ctx.rules.len()))
+    });
+    let Some(index) = shown else {
+        return ui::ask_yes_no(
+            hwnd,
+            "右側に書いた割り当ては、まだ一覧に追加されていません。\n\
+             捨てて進みますか？",
+        ) && IsWindow(hwnd).as_bool();
+    };
+    match read_editor(hwnd) {
+        Ok(setting) => {
+            CONTEXT.with(|c| {
+                if let Some(ctx) = c.borrow_mut().as_mut() {
+                    ctx.rules[index] = setting;
+                    ctx.dirty = true;
+                }
+            });
+            let selected = ui::list_index(hwnd, ID_LIST);
+            refresh_list(hwnd, selected);
+            mark_editor_clean(hwnd);
+            true
+        }
+        Err((id, message)) => {
+            let question = format!(
+                "{message}\n\nこのままでは {} 番目に反映できません。変更を捨てて進みますか？",
+                index + 1
+            );
+            if ui::ask_yes_no(hwnd, &question) {
+                return IsWindow(hwnd).as_bool();
+            }
+            ui::focus(hwnd, id);
+            false
+        }
+    }
+}
+
 /// 一覧で選んだ割り当てを右側に出す。
 unsafe fn on_select(hwnd: HWND) {
     cancel_capture(hwnd);
     let shown = CONTEXT.with(|c| c.borrow().as_ref().and_then(|ctx| ctx.shown));
-    if ui::list_index(hwnd, ID_LIST) != shown
-        && editor_differs(hwnd)
-        && !ui::ask_yes_no(
-            hwnd,
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             変更を捨てて、選んだ割り当てを表示しますか？",
-        )
-    {
+    if ui::list_index(hwnd, ID_LIST) == shown {
+        return;
+    }
+    if !apply_editor(hwnd) {
         // 選び直す前の行に戻す（右側の変更を残す）。
         refresh_list(hwnd, shown);
         return;
@@ -1111,16 +1173,7 @@ unsafe fn on_select(hwnd: HWND) {
 
 /// 「新規」: 一覧の選択を外し、右側を新しい割り当ての初期値にする。
 unsafe fn on_new(hwnd: HWND) {
-    if editor_differs(hwnd)
-        && !ui::ask_yes_no(
-            hwnd,
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             変更を捨てて、新しい割り当てを書き始めますか？",
-        )
-    {
-        return;
-    }
-    if !IsWindow(hwnd).as_bool() {
+    if !apply_editor(hwnd) {
         return;
     }
     CONTEXT.with(|c| {
@@ -1139,16 +1192,7 @@ unsafe fn on_duplicate(hwnd: HWND) {
         show_message(hwnd, "複製する割り当てを、左の一覧で選んでください。", MB_ICONWARNING);
         return;
     };
-    if editor_differs(hwnd)
-        && !ui::ask_yes_no(
-            hwnd,
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             変更を捨てて、選んだ割り当てを複製しますか？",
-        )
-    {
-        return;
-    }
-    if !IsWindow(hwnd).as_bool() {
+    if !apply_editor(hwnd) {
         return;
     }
     let copied = CONTEXT.with(|c| {
@@ -1293,6 +1337,17 @@ unsafe fn on_delete(hwnd: HWND) {
     let Some(index) = ui::list_index(hwnd, ID_LIST) else {
         return;
     };
+    let Some(target) = CONTEXT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|ctx| ctx.rules.get(index).map(hotkey_rules::describe))
+    }) else {
+        return;
+    };
+    let question = format!("{} 番目の割り当てを削除しますか？\n\n{target}", index + 1);
+    if !ui::ask_yes_no(hwnd, &question) || !IsWindow(hwnd).as_bool() {
+        return;
+    }
     let next = CONTEXT.with(|c| {
         let mut c = c.borrow_mut();
         let ctx = c.as_mut()?;
@@ -1349,37 +1404,25 @@ unsafe fn on_move(hwnd: HWND, delta: isize) {
     }
 }
 
-/// 「保存」: きっかけの重なりを確かめて settings.json に書き、メインスレッドへ反映を頼んで閉じる。
+/// 「保存して閉じる」: きっかけの重なりを確かめて settings.json に書き、メインスレッドへ反映を頼んで閉じる。
 unsafe fn on_save(hwnd: HWND) {
-    // 右側を書き換えたまま「更新」「追加」を押し忘れていないか確かめる（押し忘れると、その変更は
-    // 保存されないため）。反映しようとして入力に誤りがあれば、保存をやめて直してもらう。
+    // 編集中の割り当てはそのまま反映する。まだ追加していない新しい割り当ては、押し忘れると
+    // 保存されないので、追加するかを尋ねる。
     if editor_differs(hwnd) {
-        let selected = ui::list_index(hwnd, ID_LIST).is_some();
-        let question = if selected {
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             選んでいる割り当てに反映してから保存しますか？\n\n\
-             「いいえ」: 右側の変更は捨てて保存します。\n\
-             「キャンセル」: 保存せず、この画面に戻ります。"
-        } else {
-            "右側に書いた割り当てが、まだ一覧に追加されていません。\n\
-             新しい割り当てとして追加してから保存しますか？\n\n\
-             「いいえ」: 右側の内容は捨てて保存します。\n\
-             「キャンセル」: 保存せず、この画面に戻ります。"
-        };
-        let Some(apply) = ui::ask_yes_no_cancel(hwnd, question) else {
-            return;
-        };
-        if apply {
-            if !IsWindow(hwnd).as_bool() {
+        if ui::list_index(hwnd, ID_LIST).is_some() {
+            if !apply_editor(hwnd) {
                 return;
             }
-            // 重なりは、このあと一覧全体でまとめて確かめる。
-            let applied = if selected {
-                on_update(hwnd, false)
-            } else {
-                on_add(hwnd, false)
+        } else {
+            let question = "右側に書いた割り当てが、まだ一覧に追加されていません。\n\
+                 新しい割り当てとして追加してから保存しますか？\n\n\
+                 「いいえ」: 右側の内容は捨てて保存します。\n\
+                 「キャンセル」: 保存せず、この画面に戻ります。";
+            let Some(add) = ui::ask_yes_no_cancel(hwnd, question) else {
+                return;
             };
-            if !applied {
+            // 重なりは、このあと一覧全体でまとめて確かめる。
+            if add && (!IsWindow(hwnd).as_bool() || !on_add(hwnd, false)) {
                 return;
             }
         }
@@ -1502,6 +1545,10 @@ const FILE_FILTER: &str = "キー割り当て (*.json)\0*.json\0すべてのフ�
 
 /// 「書き出す...」: 一覧にある割り当て（保存前のものも含む）をファイルに書き出す。
 unsafe fn on_export(hwnd: HWND) {
+    // 編集中の変更も書き出す。
+    if !apply_editor(hwnd) {
+        return;
+    }
     let rules = CONTEXT.with(|c| c.borrow().as_ref().map(|ctx| ctx.rules.clone()));
     let Some(rules) = rules.filter(|r| !r.is_empty()) else {
         show_message(hwnd, "書き出す割り当てがありません。", MB_ICONWARNING);
@@ -1530,19 +1577,10 @@ unsafe fn on_export(hwnd: HWND) {
 }
 
 /// 「読み込む...」: 書き出したファイル（または settings.json）から割り当てを読み、今の一覧の
-/// 後ろに足すか、今の一覧と置き換える。「保存」を押すまでは使わない。
+/// 後ろに足すか、今の一覧と置き換える。「保存して閉じる」を押すまでは使わない。
 unsafe fn on_import(hwnd: HWND) {
-    // 読み込むと右側に読み込んだ割り当てを出すので、右側の未反映の変更は捨てることになる。
-    if editor_differs(hwnd)
-        && !ui::ask_yes_no(
-            hwnd,
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             変更を捨てて、割り当てを読み込みますか？",
-        )
-    {
-        return;
-    }
-    if !IsWindow(hwnd).as_bool() {
+    // 読み込むと右側に読み込んだ割り当てを出すので、先に右側の変更を片付ける。
+    if !apply_editor(hwnd) {
         return;
     }
     let Some(path) = ui::choose_file(hwnd, false, FILE_FILTER, "json", "") else {
@@ -1590,7 +1628,19 @@ unsafe fn on_import(hwnd: HWND) {
             MB_YESNOCANCEL | MB_ICONQUESTION,
         ) {
             IDCANCEL => return,
-            answer => answer == IDYES,
+            answer => {
+                let append = answer == IDYES;
+                if !append {
+                    let question = format!(
+                        "今の {current} 件を消して、読み込んだ {} 件に置き換えます。よろしいですか？",
+                        imported.len()
+                    );
+                    if !ui::ask_yes_no(hwnd, &question) || !IsWindow(hwnd).as_bool() {
+                        return;
+                    }
+                }
+                append
+            }
         }
     };
     let count = imported.len();
@@ -1615,7 +1665,7 @@ unsafe fn on_import(hwnd: HWND) {
     refresh_list(hwnd, first);
     show_selected(hwnd);
     log::info!("キー割り当てを読み込みました（{count} 件、{}）", path.display());
-    let mut message = format!("{count} 件の割り当てを読み込みました。「OK」を押すと保存して、使えるようになります。");
+    let mut message = format!("{count} 件の割り当てを読み込みました。「保存して閉じる」を押すと使えるようになります。");
     if !problems.is_empty() {
         message.push_str(&format!(
             "\n\nこのうち {} 件は、このままでは使えません（一覧に［誤りあり］と出ます）。選んで直してください。\n",
