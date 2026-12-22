@@ -64,6 +64,7 @@ mod png;
 mod process_picker;
 mod remap_logic;
 mod sendinput;
+mod settings_logic;
 mod settings_window;
 mod single_instance;
 mod startup;
@@ -91,6 +92,10 @@ use update_logic::Trigger;
 
 /// 使い方のページ（トレイメニューの「使い方を開く」）。
 const HELP_URL: &str = "https://github.com/Yu5rin/MyPaste#readme";
+
+/// 使い方のページの「設定画面」の節（設定画面の「使い方を開く」。`#設定画面` を URL で書いたもの）。
+const SETTINGS_HELP_URL: &str =
+    "https://github.com/Yu5rin/MyPaste#%E8%A8%AD%E5%AE%9A%E7%94%BB%E9%9D%A2";
 
 /// トレイメニューで切り替えた状態を保存できなかったときに知らせる。
 fn report_save(result: Result<(), String>) {
@@ -218,6 +223,8 @@ pub enum TrayMessage {
     OpenHistory,
     /// 使い方（README）をブラウザで開く
     OpenHelp,
+    /// 使い方の「設定画面」の節をブラウザーで開く（設定画面から）。
+    OpenSettingsHelp,
     /// キー割り当て画面を開く
     OpenHotkeys,
     /// 値貼り付けのキーとキー割り当ての一覧を表示する
@@ -487,6 +494,7 @@ fn main() {
                 }
             }
             TrayMessage::OpenHelp => update::open_in_browser(HELP_URL),
+            TrayMessage::OpenSettingsHelp => update::open_in_browser(SETTINGS_HELP_URL),
             TrayMessage::ToggleImeIndicator => {
                 if ime_indicator.is_none() {
                     // 起動時に表示ウィンドウを作れなかった。切り替えても動かないので知らせる。
@@ -711,9 +719,8 @@ fn configure_hotkeys(settings: &config::Settings, paused: bool) {
         log::warn!("{problem}");
     }
     log::info!("キー割り当て: {} 件を使います", rules.len());
-    let assigned = rules
-        .iter()
-        .any(|r| r.action == hotkey_rules::Action::ClipboardHistory);
+    let assigned = hotkey_rules::opens_history(&rules);
+    settings_window::set_history_assigned(assigned);
     keyboard::set_rules(rules);
 
     let history = clip_history::Config::from_settings(&settings.clipboard_history);
@@ -852,6 +859,19 @@ mod tests {
         assert!(!history_toggle_text(false, false).contains("続きます"));
         assert!(!history_toggle_text(true, true).contains("続きます"));
         assert!(history_toggle_text(false, true).contains("記録は続きます"));
+    }
+
+    #[test]
+    fn settings_help_points_to_a_section_of_the_readme() {
+        let fragment = SETTINGS_HELP_URL.split_once('#').unwrap().1;
+        let bytes: Vec<u8> = fragment
+            .split('%')
+            .skip(1)
+            .map(|hex| u8::from_str_radix(hex, 16).unwrap())
+            .collect();
+        let section = String::from_utf8(bytes).unwrap();
+        let heading = format!("## {section}");
+        assert!(include_str!("../README.md").lines().any(|line| line == heading), "{heading}");
     }
 
     #[test]

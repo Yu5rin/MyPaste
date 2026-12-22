@@ -540,7 +540,7 @@ unsafe fn apply_history_setting(window: HWND) {
     let _ = RemoveClipboardFormatListener(window);
     if !config.record {
         // 記録をやめる。保存した履歴（ピン留めを含む）は消さずに残し、記録を ON に戻したときに
-        // 読み直す（消したいときは、設定画面の「履歴をすべて削除」を使う）。残さない設定なら、
+        // 読み直す（消したいときは、設定画面の「ピン留め以外を削除」を使う）。残さない設定なら、
         // 覚えているものはここで捨てる。
         if previous.is_some_and(|(record, _)| record) {
             save_history_now();
