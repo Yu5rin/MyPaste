@@ -90,6 +90,8 @@ const ID_TRIGGER_TEXT: i32 = 361;
 const ID_STEPS_TEXT: i32 = 362;
 const ID_EDIT_STEPS: i32 = 363;
 const ID_REMAP_CAPTURE: i32 = 364;
+/// 「割り当ての内容」の枠（見出しに、何を編集しているかを出す）。
+const ID_GROUP: i32 = 401;
 /// キーの組み合わせの「+」。
 const ID_PLUS: i32 = 403;
 /// 「引数」の見出し。
@@ -170,7 +172,7 @@ const ITEMS: &[Item] = &[
     item(ID_EXPORT, Kind::Button, "書き出す(&E)...", 12, 452, 161, 28),
     item(ID_IMPORT, Kind::Button, "読み込む(&I)...", 181, 452, 161, 28),
     // 内容
-    item(401, Kind::Group, "割り当ての内容", 354, 8, 534, 438),
+    item(ID_GROUP, Kind::Group, "割り当ての内容", 354, 8, 534, 438),
     item(ID_ENABLED, Kind::Check, "この割り当てを使う", 366, 30, 170, 22),
     item(408, Kind::Label, "名前（空でもよい）", 544, 29, 120, 24),
     item(ID_NAME, Kind::Edit, "", 668, 29, 208, 24),
@@ -386,13 +388,38 @@ fn list_texts() -> Vec<String> {
     CONTEXT.with(|c| {
         c.borrow()
             .as_ref()
-            .map(|ctx| ctx.rules.iter().map(hotkey_rules::describe).collect())
+            .map(|ctx| {
+                // メッセージが「割り当て 3」のように番号で呼ぶので、行の頭に番号を付ける。
+                ctx.rules
+                    .iter()
+                    .enumerate()
+                    .map(|(i, rule)| format!("{}. {}", i + 1, hotkey_rules::describe(rule)))
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
 
 unsafe fn refresh_list(hwnd: HWND, select: Option<usize>) {
-    ui::set_list_items(hwnd, ID_LIST, &list_texts(), select);
+    let texts = list_texts();
+    ui::set_list_items(hwnd, ID_LIST, &texts, select);
+    ui::fit_list_width(hwnd, ID_LIST, &texts);
+}
+
+/// 右側が新しい割り当てか、何番目の編集かを枠の見出しに出し、上書きする相手が無ければ
+/// 「上書き」を押せなくする。
+unsafe fn update_mode(hwnd: HWND) {
+    let shown = CONTEXT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|ctx| ctx.shown.filter(|i| *i < ctx.rules.len()))
+    });
+    let title = match shown {
+        Some(i) => format!("割り当ての内容（{} 番目を編集中）", i + 1),
+        None => "割り当ての内容（新規）".to_string(),
+    };
+    set_text(hwnd, ID_GROUP, &title);
+    ui::set_enabled(hwnd, ID_UPDATE, shown.is_some());
 }
 
 /// 割り当てを右側の欄に入れる。
@@ -748,6 +775,7 @@ unsafe fn update_fields(hwnd: HWND) {
     ui::set_enabled(hwnd, ID_PICK_APP, some_apps);
     update_steps_text(hwnd);
     update_trigger_text(hwnd);
+    update_mode(hwnd);
 }
 
 /// マクロの手順のまとめを書き直す。
@@ -1044,6 +1072,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     context.font = font;
                 }
             });
+            // 文字の大きさが変わるので、一覧の横スクロールの幅を測り直す。
+            ui::fit_list_width(hwnd, ID_LIST, &list_texts());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1207,6 +1237,7 @@ unsafe fn on_add(hwnd: HWND, check_overlap: bool) -> bool {
     refresh_list(hwnd, index);
     mark_editor_clean(hwnd);
     update_trigger_text(hwnd);
+    update_mode(hwnd);
     true
 }
 
@@ -1253,6 +1284,7 @@ unsafe fn on_update(hwnd: HWND, check_overlap: bool) -> bool {
     refresh_list(hwnd, Some(index));
     mark_editor_clean(hwnd);
     update_trigger_text(hwnd);
+    update_mode(hwnd);
     true
 }
 
@@ -1283,6 +1315,7 @@ unsafe fn on_delete(hwnd: HWND) {
         });
         mark_editor_clean(hwnd);
         update_trigger_text(hwnd);
+        update_mode(hwnd);
     }
 }
 
@@ -1312,6 +1345,7 @@ unsafe fn on_move(hwnd: HWND, delta: isize) {
     if let Some(to) = moved {
         refresh_list(hwnd, Some(to));
         update_trigger_text(hwnd);
+        update_mode(hwnd);
     }
 }
 
@@ -1324,13 +1358,18 @@ unsafe fn on_save(hwnd: HWND) {
         let question = if selected {
             "右側で変更した内容が、まだ一覧に反映されていません。\n\
              選んでいる割り当てに反映してから保存しますか？\n\n\
-             「いいえ」を選ぶと、右側の変更は保存しません。"
+             「いいえ」: 右側の変更は捨てて保存します。\n\
+             「キャンセル」: 保存せず、この画面に戻ります。"
         } else {
             "右側に書いた割り当てが、まだ一覧に追加されていません。\n\
              新しい割り当てとして追加してから保存しますか？\n\n\
-             「いいえ」を選ぶと、右側の内容は保存しません。"
+             「いいえ」: 右側の内容は捨てて保存します。\n\
+             「キャンセル」: 保存せず、この画面に戻ります。"
         };
-        if ui::ask_yes_no(hwnd, question) {
+        let Some(apply) = ui::ask_yes_no_cancel(hwnd, question) else {
+            return;
+        };
+        if apply {
             if !IsWindow(hwnd).as_bool() {
                 return;
             }

@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OK, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WNDCLASSW,
     WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
-    WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE, WS_HSCROLL, WS_VSCROLL,
 };
 
 use crate::ime_logic;
@@ -66,6 +66,40 @@ pub unsafe fn set_list_items(hwnd: HWND, id: i32, items: &[String], select: Opti
         let index = select.map(|i| i as isize).unwrap_or(-1);
         SendMessageW(list, LB_SETCURSEL, WPARAM(index as usize), LPARAM(0));
     }
+}
+
+/// リストボックスを、いちばん長い行まで横にスクロールできるようにする（スクロールの幅を
+/// 設定しない一覧では、横のスクロールバーは出ない）。中身やフォントを変えたあとで呼ぶ。
+pub unsafe fn fit_list_width(hwnd: HWND, id: i32, items: &[String]) {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, HGDIOBJ};
+    use windows::Win32::UI::WindowsAndMessaging::{LB_SETHORIZONTALEXTENT, WM_GETFONT};
+    let Ok(list) = GetDlgItem(hwnd, id) else {
+        return;
+    };
+    let dc = GetDC(list);
+    if dc.is_invalid() {
+        return;
+    }
+    let font = SendMessageW(list, WM_GETFONT, WPARAM(0), LPARAM(0));
+    let old = (font.0 != 0).then(|| SelectObject(dc, HGDIOBJ(font.0 as *mut core::ffi::c_void)));
+    let mut width = 0;
+    for item in items {
+        let text: Vec<u16> = item.encode_utf16().collect();
+        let mut size = SIZE::default();
+        if GetTextExtentPoint32W(dc, &text, &mut size).as_bool() {
+            width = width.max(size.cx);
+        }
+    }
+    // 右端の文字が枠に触れないように、平均の 2 文字分ほどの余白を足す。
+    let mut margin = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &[u16::from(b'0'); 2], &mut margin);
+    if let Some(old) = old {
+        SelectObject(dc, old);
+    }
+    ReleaseDC(list, dc);
+    let extent = if width > 0 { width + margin.cx } else { 0 };
+    SendMessageW(list, LB_SETHORIZONTALEXTENT, WPARAM(extent as usize), LPARAM(0));
 }
 
 /// リストボックスの `index` 行目の文字だけを書き換え、その行を選ぶ（ほかの行とスクロールの
@@ -101,6 +135,23 @@ pub unsafe fn ask_yes_no(owner: HWND, text: &str) -> bool {
         w!("アタイの貼り付け"),
         MB_YESNO | MB_ICONQUESTION,
     ) == IDYES
+}
+
+/// 「はい」「いいえ」「キャンセル」で尋ねる。「はい」なら `Some(true)`、「いいえ」なら
+/// `Some(false)`、キャンセル（Esc や閉じるボタンも）なら `None`。
+pub unsafe fn ask_yes_no_cancel(owner: HWND, text: &str) -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL};
+    let text = wide(text);
+    match MessageBoxW(
+        owner,
+        PCWSTR(text.as_ptr()),
+        w!("アタイの貼り付け"),
+        MB_YESNOCANCEL | MB_ICONQUESTION,
+    ) {
+        IDYES => Some(true),
+        IDNO => Some(false),
+        _ => None,
+    }
 }
 
 /// アプリの終了時に、画面を「保存せず・確かめずに」閉じさせるメッセージ。
@@ -427,7 +478,7 @@ pub unsafe fn create_controls(hwnd: HWND, items: &[Item], font: HFONT) {
             ),
             Kind::ListBox => (
                 w!("LISTBOX"),
-                LBS_NOTIFY as u32 | WS_VSCROLL.0 | WS_TABSTOP.0,
+                LBS_NOTIFY as u32 | WS_VSCROLL.0 | WS_HSCROLL.0 | WS_TABSTOP.0,
                 WS_EX_CLIENTEDGE.0,
             ),
             Kind::Tabs => (w!("SysTabControl32"), WS_TABSTOP.0 | WS_CLIPSIBLINGS.0, 0),
