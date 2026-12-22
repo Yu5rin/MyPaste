@@ -340,8 +340,9 @@ pub fn preview(params: Params) -> bool {
     }
 }
 
-/// 入力モードと同じ見た目で、短いお知らせ（例 `"固定"`）を表示する。キー割り当ての結果を
-/// 知らせるのに使う。入力モード表示が OFF でも表示する。監視スレッドが動いていなければ `false`。
+/// 入力モードと同じ配色の横長の四角で、短いお知らせ（例 `"手前に固定しました"`）を表示する。
+/// キー割り当ての結果を知らせるのに使う。読み終えられるよう、入力モードより長く出す。
+/// 入力モード表示が OFF でも表示する。監視スレッドが動いていなければ `false`。
 pub fn notify(label: &'static str) -> bool {
     let window = WINDOW.load(Ordering::SeqCst);
     if window == 0 {
@@ -431,8 +432,8 @@ struct State {
     showing: Option<Showing>,
     /// 作成済みのフォントと、その文字の高さ（DPI が変わったら作り直す）。
     font: Option<(HFONT, i32)>,
-    /// 現在の一辺（実際のピクセル）。描画に使う。
-    size: i32,
+    /// 現在の幅と高さ（実際のピクセル）。描画に使う。
+    size: (i32, i32),
     /// IME の状態を取れたかの記録を、増やしすぎないための控え。
     readability: ReadabilityLog,
     /// いまの入力モードを出し続ける小さな印（[`Badge`]）。
@@ -461,7 +462,7 @@ struct BadgeState {
 /// 表示中の内容。
 #[derive(Clone, Copy)]
 struct Showing {
-    /// 表示する文字（入力モードの `あ` など。お知らせでは 2〜3 文字）。
+    /// 表示する文字（入力モードの `あ` など。お知らせでは短い文）。
     label: &'static str,
     started: Instant,
     timing: Timing,
@@ -470,6 +471,17 @@ struct Showing {
     theme: Theme,
     /// 設定画面のプレビューやお知らせか（機能が OFF でも消さない）。
     forced: bool,
+}
+
+/// 何として表示するか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// 入力モードが切り替わった。
+    Mode,
+    /// 設定画面のプレビュー。
+    Preview,
+    /// お知らせ（横長の四角で、長めに出す）。
+    Notice,
 }
 
 /// 前面ウィンドウから読み取った状態。
@@ -508,7 +520,7 @@ fn thread_main(ready: mpsc::Sender<u32>) {
                 app_modes: AppModeTracker::default(),
                 showing: None,
                 font: None,
-                size: 0,
+                size: (0, 0),
                 readability: ReadabilityLog::default(),
                 badge: BadgeState {
                     hwnd: badge_hwnd,
@@ -615,14 +627,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let params = PREVIEW.lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(params) = params {
                 // 入力位置はプレビューでは取れない（前面は設定画面）ので、中央に出す。
-                show(ImeMode::Hiragana.label(), None, &params, true);
+                show(ImeMode::Hiragana.label(), None, &params, Shown::Preview);
             }
             LRESULT(0)
         }
         WM_APP_NOTICE => {
             let label = NOTICE.lock().unwrap_or_else(|p| p.into_inner()).take();
             if let Some(label) = label {
-                show(label, None, &current_params(), true);
+                show(label, None, &current_params(), Shown::Notice);
             }
             LRESULT(0)
         }
@@ -745,7 +757,7 @@ unsafe fn on_poll() {
             return;
         }
         log::debug!("入力モード: {} を表示します（位置: {}）", mode.label(), params.position.as_setting());
-        show(mode.label(), observed.caret, &params, false);
+        show(mode.label(), observed.caret, &params, Shown::Mode);
     }
 }
 
@@ -1638,22 +1650,41 @@ unsafe fn monitor_info(monitor: HMONITOR) -> Option<(RECT, u32)> {
     Some((info.rcWork, dpi))
 }
 
-/// 表示する位置（左上）と一辺（実際のピクセル）を決める。
-unsafe fn placement(caret: Option<RECT>, params: &Params) -> Option<(i32, i32, i32)> {
-    let base = params.size as i32;
-    let near = |point: POINT, below: i32| -> Option<(i32, i32, i32)> {
+/// 表示する四角（位置・大きさ）と、文字の高さ（すべて実際のピクセル）。
+struct Placement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    font_height: i32,
+}
+
+/// 表示する位置（左上）と大きさ・文字の高さを決める。
+unsafe fn placement(label: &str, caret: Option<RECT>, params: &Params, shown: Shown) -> Option<Placement> {
+    // モニターの拡大率と作業領域に合わせた (幅, 高さ, 文字の高さ)。
+    let shape = |work: &RECT, dpi: u32| -> (i32, i32, i32) {
+        if shown == Shown::Notice {
+            let shape = ime_logic::notice_shape(label, dpi, work.right - work.left);
+            (shape.width, shape.height, shape.font_height)
+        } else {
+            // 入力モードは正方形。文字の高さは一辺の 55%。
+            let size = ime_logic::scale_for_dpi(params.size as i32, dpi);
+            (size, size, size * 55 / 100)
+        }
+    };
+    let near = |point: POINT, below: i32| -> Option<Placement> {
         let (work, dpi) = monitor_info(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST))?;
-        let size = ime_logic::scale_for_dpi(base, dpi);
+        let (width, height, font_height) = shape(&work, dpi);
         let gap = ime_logic::scale_for_dpi(NEAR_GAP, dpi);
-        let (x, y) = ime_logic::origin_near_point(
+        let (x, y) = ime_logic::rect_origin_near_point(
             point.x,
             point.y,
             below,
             (work.left, work.top, work.right, work.bottom),
-            size,
+            (width, height),
             gap,
         );
-        Some((x, y, size))
+        Some(Placement { x, y, width, height, font_height })
     };
 
     match (params.position, caret) {
@@ -1685,26 +1716,31 @@ unsafe fn placement(caret: Option<RECT>, params: &Params) -> Option<(i32, i32, i
     let foreground = GetForegroundWindow();
     let monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
     let (work, dpi) = monitor_info(monitor)?;
-    let size = ime_logic::scale_for_dpi(base, dpi);
-    let (x, y) = ime_logic::centered_origin(work.left, work.top, work.right, work.bottom, size);
-    Some((x, y, size))
+    let (width, height, font_height) = shape(&work, dpi);
+    let (x, y) = ime_logic::centered_origin(
+        (work.left, work.top, work.right, work.bottom),
+        (width, height),
+    );
+    Some(Placement { x, y, width, height, font_height })
 }
 
-/// 文字（入力モードやお知らせ）を表示する。`forced` は設定画面のプレビューやお知らせか。
-unsafe fn show(label: &'static str, caret: Option<RECT>, params: &Params, forced: bool) {
-    let Some((x, y, size)) = placement(caret, params) else {
+/// 文字（入力モードやお知らせ）を表示する。
+unsafe fn show(label: &'static str, caret: Option<RECT>, params: &Params, shown: Shown) {
+    let Some(Placement { x, y, width, height, font_height }) = placement(label, caret, params, shown)
+    else {
         return;
     };
+    let mut timing = params.timing;
+    if shown == Shown::Notice {
+        timing.hold_ms = ime_logic::notice_hold_ms(label, timing.hold_ms);
+    }
     let alpha = ime_logic::opacity_to_alpha(params.opacity);
 
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(state) = s.as_mut() else { return };
 
-        // 文字の高さは一辺の 55%。2 文字以上のお知らせは、横に収まるよう小さくする。
         // 高さが変わったときだけフォントを作り直す。
-        let chars = label.chars().count().max(1) as i32;
-        let font_height = (size * 55 / 100).min(size * 80 / 100 / chars);
         if state.font.map(|(_, h)| h) != Some(font_height) {
             if let Some((old, _)) = state.font.take() {
                 let _ = DeleteObject(old);
@@ -1730,19 +1766,19 @@ unsafe fn show(label: &'static str, caret: Option<RECT>, params: &Params, forced
             }
         }
 
-        state.size = size;
+        state.size = (width, height);
         state.showing = Some(Showing {
             label,
             started: Instant::now(),
-            timing: params.timing,
+            timing,
             alpha,
             theme: params.theme,
-            forced,
+            forced: shown != Shown::Mode,
         });
         let hwnd = state.hwnd;
 
-        let radius = size / 4;
-        let region = CreateRoundRectRgn(0, 0, size + 1, size + 1, radius, radius);
+        let radius = height / 4;
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
         // SetWindowRgn が成功すると、リージョンの所有権はウィンドウへ移る（削除しない）。
         SetWindowRgn(hwnd, region, true);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
@@ -1751,8 +1787,8 @@ unsafe fn show(label: &'static str, caret: Option<RECT>, params: &Params, forced
             HWND_TOPMOST,
             x,
             y,
-            size,
-            size,
+            width,
+            height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = InvalidateRect(hwnd, None, true);
@@ -1810,8 +1846,8 @@ unsafe fn on_paint(hwnd: HWND) {
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: state.size,
-            bottom: state.size,
+            right: state.size.0,
+            bottom: state.size.1,
         };
 
         let brush = CreateSolidBrush(COLORREF(background));
