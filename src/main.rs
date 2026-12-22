@@ -27,9 +27,9 @@
 //!   10 分おきに [`TrayMessage::UpdateTick`] を送る小さなスレッドが作る。
 //!
 //! ## 一時停止
-//! トレイの「30 分間 一時停止」で、値貼り付け・キー割り当て・クリップボードの履歴（記録と、
-//! 一覧を出すキー）・入力モードの表示を、まとめて止める。止めるのはメインスレッドが持つ
-//! 「いつまで止めるか」（`paused_until`）だけで、settings.json や機能ごとの ON/OFF は
+//! トレイの「一時停止」（30 分・1 時間・解除するまで）で、値貼り付け・キー割り当て・
+//! クリップボードの履歴（記録と、一覧を出すキー）・入力モードの表示を、まとめて止める。止めるのはメインスレッドが持つ
+//! 「いつまで止めるか」（[`tray::Pause`]）だけで、settings.json や機能ごとの ON/OFF は
 //! 変えない。設定を反映するところ（[`apply_settings`]・[`configure_hotkeys`]・
 //! [`apply_pause`]）はどれもこれを見て、止めている間は機能を動かさない。解除したときは、
 //! その時点の設定をそのまま反映する。解除の時刻は、[`TrayMessage::PauseTick`] を送る
@@ -80,11 +80,12 @@ mod update_logic;
 #[path = "log.rs"]
 mod logging;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use update_logic::Trigger;
 
@@ -97,9 +98,82 @@ fn report_save(result: Result<(), String>) {
         log::error!("設定を保存できませんでした: {e}");
         notice_in_background(format!(
             "切り替えた状態を保存できませんでした。\n\
-             今回の起動中は切り替えた状態で動きますが、次回の起動では元に戻ります。\n\n詳細: {e}"
+             今回の起動中は切り替えた状態で動きますが、次回の起動では元に戻ります。\n\n\
+             {SAVE_FAILED_HINT}\n\n詳細: {e}"
         ));
     }
+}
+
+/// 設定を保存できなかったときの、考えられる原因と次にすること。
+const SAVE_FAILED_HINT: &str = "設定ファイルをほかのアプリが使っているか、書き込めない場所に\
+    アプリを置いている可能性があります。設定ファイルを開いているアプリを閉じるか、アプリを\
+    デスクトップやドキュメントなどのフォルダーに移してから、もう一度切り替えてください。";
+
+/// 機能の ON/OFF をトレイで切り替えたときのお知らせ。
+fn toggle_text(feature: &str, on: bool) -> String {
+    format!("{feature}を {} にしました。", if on { "ON" } else { "OFF" })
+}
+
+/// クリップボードの履歴を切り替えたときのお知らせ。`recording` は、切り替えたあとも実際に記録して
+/// いるか（一覧を出すキー割り当てがあると、OFF にしても記録は続く）。
+fn history_toggle_text(on: bool, recording: bool) -> String {
+    let text = toggle_text("クリップボードの履歴の記録", on);
+    if !on && recording {
+        format!("{text}ただし、履歴の一覧を出すキー割り当てがあるため、記録は続きます。")
+    } else {
+        text
+    }
+}
+
+/// 終了の前に確かめる文。`open` は、開いている編集の画面の名前。
+fn quit_question(open: &[&str]) -> String {
+    format!(
+        "{}の画面が開いています。\n\
+         終了すると、保存していない変更は消えます。\n\n\
+         このまま終了しますか？（「いいえ」を選ぶと、開いている画面に戻ります）",
+        open.join("・")
+    )
+}
+
+/// 終了してよいか尋ねている間か（メニューの「終了」を続けて選んでも、2 つ尋ねない）。
+static ASKING_QUIT: AtomicBool = AtomicBool::new(false);
+
+/// メニューの「終了」。編集の画面が開いていれば、保存していない変更が黙って消えないように
+/// 確かめてから終了する。メインスレッドを止めないよう、別のスレッドで尋ねる（更新で入れ替えた
+/// あとの終了は [`TrayMessage::Quit`] が直接届くので、ここを通らない）。
+fn ask_quit(tx: &mpsc::Sender<TrayMessage>) {
+    /// 編集の画面の名前・開いているか・手前に出す頼み。
+    type EditorWindow = (&'static str, fn() -> bool, fn() -> TrayMessage);
+    let windows: [EditorWindow; 3] = [
+        ("設定", settings_window::is_open, || TrayMessage::OpenSettings),
+        ("キー割り当て", hotkey_window::is_open, || TrayMessage::OpenHotkeys),
+        ("定型文", snippet_window::is_open, || TrayMessage::OpenSnippets),
+    ];
+    let open: Vec<&str> = windows
+        .iter()
+        .filter(|(_, is_open, _)| is_open())
+        .map(|(name, _, _)| *name)
+        .collect();
+    if open.is_empty() {
+        let _ = tx.send(TrayMessage::Quit);
+        return;
+    }
+    if ASKING_QUIT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let tx = tx.clone();
+    let question = quit_question(&open);
+    thread::spawn(move || {
+        if unsafe { ui::ask_danger(HWND::default(), &question) } {
+            let _ = tx.send(TrayMessage::Quit);
+        } else {
+            // まだ開いている画面を手前に出す（開いている画面に「開く」を頼むと、手前に出る）。
+            for (_, _, show) in windows.iter().filter(|(_, is_open, _)| is_open()) {
+                let _ = tx.send(show());
+            }
+        }
+        ASKING_QUIT.store(false, Ordering::SeqCst);
+    });
 }
 
 /// 失敗のお知らせを、別のスレッドで出す。メインスレッドで出すと、閉じるまでトレイの操作や
@@ -112,8 +186,6 @@ fn notice_in_background(text: String) {
 
 /// 動いている間の更新確認の時刻かを確かめる間隔。
 const UPDATE_TICK: Duration = Duration::from_secs(10 * 60);
-/// 一時停止する長さ。
-const PAUSE_DURATION: Duration = Duration::from_secs(30 * 60);
 /// 一時停止を解除する時刻かを確かめる間隔。
 const PAUSE_TICK: Duration = Duration::from_secs(30);
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
@@ -126,8 +198,10 @@ pub enum TrayMessage {
     ToggleStartup,
     /// 入力モード表示 ON/OFF 切替
     ToggleImeIndicator,
-    /// 一時停止する・解除する
-    TogglePause,
+    /// 一時停止する
+    Pause(tray::PauseLength),
+    /// 一時停止を解除する
+    Resume,
     /// 一時停止を解除する時刻か確かめる（30 秒おき）
     PauseTick,
     /// 設定画面を開く
@@ -140,6 +214,8 @@ pub enum TrayMessage {
     ToggleHotkeys,
     /// クリップボードの履歴 ON/OFF 切替
     ToggleHistory,
+    /// クリップボードの履歴の一覧を出す
+    OpenHistory,
     /// 使い方（README）をブラウザで開く
     OpenHelp,
     /// キー割り当て画面を開く
@@ -158,7 +234,9 @@ pub enum TrayMessage {
     UpdateProgress(u64),
     /// 更新処理が終わった（進捗表示を戻す）
     UpdateFinished,
-    /// 終了
+    /// メニューの「終了」（編集の画面が開いていれば、確かめてから終了する）
+    AskQuit,
+    /// 終了（確かめない。更新で入れ替えたあとにも使う）
     Quit,
 }
 
@@ -214,7 +292,8 @@ fn main() {
             update::notice_box(
                 &format!(
                     "キーボードフックの設置に失敗したため、アプリを起動できません。\n\n\
-                     他のキーボード関連ソフトと競合している可能性があります。\n\n詳細: {e}"
+                     他のキーボード関連ソフトと競合している可能性があります。\
+                     そのソフトを終了してから、もう一度起動してください。\n\n詳細: {e}"
                 ),
                 MB_OK | MB_ICONERROR,
             );
@@ -225,7 +304,8 @@ fn main() {
             // フックスレッドが応答を送らずに終了した（パニックなど）。
             log::error!("フックスレッドから応答がなかったため終了します");
             update::notice_box(
-                "キーボードフックの初期化中に問題が発生したため、アプリを起動できません。",
+                "キーボードフックの初期化中に問題が発生したため、アプリを起動できません。\n\n\
+                 もう一度起動してください。続くときは、Windows を再起動してからお試しください。",
                 MB_OK | MB_ICONERROR,
             );
             let _ = hook_thread.join();
@@ -248,7 +328,7 @@ fn main() {
             history: settings.clipboard_history.enabled,
             ime_indicator: ime_indicator.is_some() && ime_indicator::is_enabled(),
             startup: startup::is_enabled(),
-            paused_until: None,
+            pause: None,
         },
     ) {
         Ok(t) => t,
@@ -258,7 +338,9 @@ fn main() {
             // MessageBox で知らせる（さもないと無言で終了してしまう）。
             update::notice_box(
                 &format!(
-                    "タスクトレイの初期化に失敗したため、アプリを起動できません。\n\n詳細: {e}"
+                    "タスクトレイの初期化に失敗したため、アプリを起動できません。\n\n\
+                     Windows の起動の途中か、メモリなどが足りなくなっている可能性があります。\
+                     少し待ってから、もう一度起動してください。\n\n詳細: {e}"
                 ),
                 MB_OK | MB_ICONERROR,
             );
@@ -305,69 +387,80 @@ fn main() {
             }
         });
     }
-    // 一時停止しているときは、解除する日時（スリープしていた間も数えるよう、時計で持つ）。
-    let mut paused_until: Option<SystemTime> = None;
+    // 一時停止しているときは、いつまでか（スリープしていた間も数えるよう、時計で持つ）。
+    let mut pause: Option<tray::Pause> = None;
 
     // --- メインループ: トレイのメニュー操作を処理 ---
     for msg in rx {
         // 一時停止している間は、機能ごとの ON/OFF をメニューで選べないようにしてある。
         // 万一届いても、止めている機能を動かさないよう受け付けない。
-        if paused_until.is_some()
+        if pause.is_some()
             && matches!(
                 msg,
                 TrayMessage::Toggle
                     | TrayMessage::ToggleHotkeys
                     | TrayMessage::ToggleHistory
                     | TrayMessage::ToggleImeIndicator
+                    | TrayMessage::OpenHistory
             )
         {
             continue;
         }
-        let paused = paused_until.is_some();
+        let paused = pause.is_some();
         match msg {
-            TrayMessage::TogglePause => {
-                paused_until = if paused {
-                    log::info!("一時停止を解除しました");
-                    None
-                } else {
-                    log::info!("{} 分間、一時停止します", PAUSE_DURATION.as_secs() / 60);
-                    Some(SystemTime::now() + PAUSE_DURATION)
-                };
-                apply_pause(&settings, &tray, ime_indicator.is_some(), paused_until);
+            TrayMessage::Pause(length) => {
+                let now = SystemTime::now();
+                let started = tray::Pause::start(length, now);
+                log::info!("一時停止します（{length:?}）");
+                pause = Some(started);
+                apply_pause(&settings, &tray, ime_indicator.is_some(), pause);
+                tray.notify(&started.started_text(now));
+            }
+            TrayMessage::Resume => {
+                log::info!("一時停止を解除しました");
+                pause = None;
+                apply_pause(&settings, &tray, ime_indicator.is_some(), None);
+                tray.notify("一時停止を解除して、元の動作に戻りました。");
             }
             TrayMessage::PauseTick => {
-                let Some(until) = paused_until else {
+                let Some(current) = pause else {
                     continue;
                 };
-                let now = SystemTime::now();
-                if tray::minutes_left(until, now) == 0 {
-                    log::info!("一時停止の時間が過ぎたため、解除しました");
-                    paused_until = None;
-                    apply_pause(&settings, &tray, ime_indicator.is_some(), None);
-                    tray.notify("一時停止を終えて、元の動作に戻りました。");
-                } else if until.duration_since(now).is_ok_and(|left| left > PAUSE_DURATION) {
-                    // 時計が戻された。止める長さが 30 分を超えないようにする。
-                    paused_until = Some(now + PAUSE_DURATION);
-                    tray.update(|s| s.paused_until = paused_until);
+                match current.check(SystemTime::now()) {
+                    tray::PauseCheck::Expired => {
+                        log::info!("一時停止の時間が過ぎたため、解除しました");
+                        pause = None;
+                        apply_pause(&settings, &tray, ime_indicator.is_some(), None);
+                        tray.notify("一時停止を終えて、元の動作に戻りました。");
+                    }
+                    tray::PauseCheck::Continue(next) => {
+                        // ツールチップの残り時間も出し直す。
+                        pause = Some(next);
+                        tray.update(|s| s.pause = pause);
+                    }
                 }
             }
             TrayMessage::Toggle => {
                 let on = keyboard::toggle();
                 settings.remap.enabled = on;
                 tray.update(|s| s.remap = on);
+                tray.notify(&toggle_text("値貼り付け", on));
                 report_save(config::save_remap_enabled(on));
                 log::info!("値貼り付け: {}", if on { "有効" } else { "無効" });
             }
             TrayMessage::ToggleStartup => match startup::toggle() {
                 Ok(enabled) => {
                     tray.update(|s| s.startup = enabled);
+                    tray.notify(&toggle_text("Windows の起動時に実行する設定", enabled));
                     log::info!("自動起動: {}", if enabled { "有効" } else { "無効" })
                 }
                 Err(e) => {
                     log::error!("自動起動設定失敗: {e}");
                     tray.update(|s| s.startup = startup::is_enabled());
                     notice_in_background(format!(
-                        "Windows の起動時に実行する設定を、切り替えられませんでした。\n\n詳細: {e}"
+                        "Windows の起動時に実行する設定を、切り替えられませんでした。\n\n\
+                         スタートアップのフォルダーに書き込めないか、セキュリティ対策ソフトが\
+                         止めている可能性があります。少し待ってから、もう一度お試しください。\n\n詳細: {e}"
                     ));
                 }
             },
@@ -378,15 +471,29 @@ fn main() {
                 settings.clipboard_history.keep_open = actions::history_keep_open();
                 configure_hotkeys(&settings, paused);
                 tray.update(|s| s.history = on);
+                tray.notify(&history_toggle_text(on, actions::history_recording()));
                 report_save(config::save_clipboard_history_enabled(on));
                 log::info!("クリップボードの履歴: {}", if on { "有効" } else { "無効" });
+            }
+            TrayMessage::OpenHistory => {
+                if actions::history_recording() {
+                    actions::open_history_list();
+                } else {
+                    tray.notify(
+                        "クリップボードの履歴を記録していないため、一覧を開けません。\
+                         メニューの「クリップボードの履歴を記録する」を ON にすると、\
+                         次にコピーしたものから残ります。",
+                    );
+                }
             }
             TrayMessage::OpenHelp => update::open_in_browser(HELP_URL),
             TrayMessage::ToggleImeIndicator => {
                 if ime_indicator.is_none() {
                     // 起動時に表示ウィンドウを作れなかった。切り替えても動かないので知らせる。
                     notice_in_background(
-                        "入力モード表示を開始できなかったため、切り替えられません。".to_string(),
+                        "入力モード表示を開始できなかったため、切り替えられません。\n\n\
+                         アプリをいったん終了して、もう一度起動してからお試しください。"
+                            .to_string(),
                     );
                     continue;
                 }
@@ -394,14 +501,9 @@ fn main() {
                 ime_indicator::set_enabled(on);
                 settings.ime_indicator.enabled = on;
                 tray.update(|s| s.ime_indicator = on);
+                tray.notify(&toggle_text("入力モードの表示", on));
                 // 次回の起動でも同じ状態になるよう settings.json に保存する。
-                if let Err(e) = config::save_ime_indicator_enabled(on) {
-                    log::error!("入力モード表示の設定を保存できませんでした: {e}");
-                    notice_in_background(format!(
-                        "入力モード表示の設定を保存できませんでした。\n\
-                         今回の起動中は切り替えた状態で動きますが、次回の起動では元に戻ります。\n\n詳細: {e}"
-                    ));
-                }
+                report_save(config::save_ime_indicator_enabled(on));
                 log::info!("入力モード表示: {}", if on { "有効" } else { "無効" });
             }
             TrayMessage::OpenSettings => {
@@ -443,6 +545,7 @@ fn main() {
                 let on = keyboard::toggle_rules();
                 settings.hotkeys_enabled = on;
                 tray.update(|s| s.hotkeys = on);
+                tray.notify(&toggle_text("キー割り当て", on));
                 report_save(config::save_hotkeys_enabled(on));
                 log::info!("キー割り当て: {}", if on { "有効" } else { "無効" });
             }
@@ -483,6 +586,7 @@ fn main() {
             TrayMessage::UpdateFinished => {
                 tray.clear_progress();
             }
+            TrayMessage::AskQuit => ask_quit(&tx),
             TrayMessage::Quit => {
                 log::info!("終了要求を受信");
                 // 更新の入れ替え（exe ↔ .old ↔ .new のリネーム）が進行中に
@@ -498,6 +602,7 @@ fn main() {
     settings_window::close();
     hotkey_window::close();
     snippet_window::close();
+    actions::close_assignment_list();
     if let Some(indicator) = ime_indicator {
         indicator.stop();
     }
@@ -579,9 +684,9 @@ fn apply_pause(
     settings: &config::Settings,
     tray: &tray::Menu,
     indicator_running: bool,
-    paused_until: Option<SystemTime>,
+    pause: Option<tray::Pause>,
 ) {
-    let paused = paused_until.is_some();
+    let paused = pause.is_some();
     keyboard::set_enabled(settings.remap.enabled && !paused);
     keyboard::set_rules_enabled(settings.hotkeys_enabled && !paused);
     configure_hotkeys(settings, paused);
@@ -593,7 +698,7 @@ fn apply_pause(
         s.hotkeys = settings.hotkeys_enabled;
         s.history = settings.clipboard_history.enabled;
         s.ime_indicator = indicator_running && settings.ime_indicator.enabled;
-        s.paused_until = paused_until;
+        s.pause = pause;
     });
 }
 
@@ -729,5 +834,30 @@ fn post_quit(thread_id: u32) {
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
     unsafe {
         let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_text_names_the_feature_and_state() {
+        assert_eq!(toggle_text("値貼り付け", true), "値貼り付けを ON にしました。");
+        assert_eq!(toggle_text("キー割り当て", false), "キー割り当てを OFF にしました。");
+    }
+
+    #[test]
+    fn history_toggle_text_tells_when_recording_goes_on() {
+        assert!(!history_toggle_text(false, false).contains("続きます"));
+        assert!(!history_toggle_text(true, true).contains("続きます"));
+        assert!(history_toggle_text(false, true).contains("記録は続きます"));
+    }
+
+    #[test]
+    fn quit_question_names_the_open_windows() {
+        let text = quit_question(&["設定", "定型文"]);
+        assert!(text.starts_with("設定・定型文の画面が開いています。"));
+        assert!(text.contains("保存していない変更は消えます"));
     }
 }

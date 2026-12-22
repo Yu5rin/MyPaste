@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontIndirectW, DeleteObject, GetMonitorInfoW, MonitorFromPoint, COLOR_BTNFACE, HBRUSH,
     HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -24,15 +24,15 @@ use windows::Win32::UI::Controls::{
     CheckDlgButton, InitCommonControlsEx, IsDlgButtonChecked, BST_CHECKED, BST_UNCHECKED,
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
 };
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, SystemParametersInfoForDpi};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetCursorPos, GetDlgItem, GetMessageW,
+    CreateWindowExW, DispatchMessageW, GetCursorPos, GetDlgItem, GetMessageW, GetPropW,
     GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, LoadIconW, MessageBoxW,
-    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowPos,
+    PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetPropW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
     BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, HMENU, LBS_NOTIFY,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, HMENU, LBS_EXTENDEDSEL, LBS_NOTIFY,
     MB_OK, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WNDCLASSW,
     WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -53,6 +53,8 @@ pub const CBN_SELCHANGE: u32 = 1;
 /// `CBN_CLOSEUP`（コンボボックスの一覧が閉じた通知コード）。一覧の外を押して閉じると選択が
 /// 元に戻るので、このときにも選択を読み直す。
 pub const CBN_CLOSEUP: u32 = 8;
+/// `EN_CHANGE`（入力欄の中身が変わった通知コード）。
+pub const EN_CHANGE: u32 = 0x0300;
 
 /// リストボックスの中身を入れ直し、`select` の行を選ぶ。
 pub unsafe fn set_list_items(hwnd: HWND, id: i32, items: &[String], select: Option<usize>) {
@@ -137,21 +139,129 @@ pub unsafe fn ask_yes_no(owner: HWND, text: &str) -> bool {
     ) == IDYES
 }
 
-/// 「はい」「いいえ」「キャンセル」で尋ねる。「はい」なら `Some(true)`、「いいえ」なら
-/// `Some(false)`、キャンセル（Esc や閉じるボタンも）なら `None`。
-pub unsafe fn ask_yes_no_cancel(owner: HWND, text: &str) -> Option<bool> {
-    use windows::Win32::UI::WindowsAndMessaging::{IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL};
+/// 取り返しのつかない操作（消す・捨てる・置き換える）の確認。既定のボタンは「いいえ」なので、
+/// Enter を続けて押しても実行しない。「はい」なら `true`。
+pub unsafe fn ask_danger(owner: HWND, text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
     let text = wide(text);
-    match MessageBoxW(
+    // 持ち主の無い確認は、ほかの画面の後ろに隠れないようにする。
+    let front = if owner.is_invalid() {
+        MB_SETFOREGROUND | MB_TOPMOST
+    } else {
+        MESSAGEBOX_STYLE(0)
+    };
+    MessageBoxW(
         owner,
         PCWSTR(text.as_ptr()),
         w!("アタイの貼り付け"),
-        MB_YESNOCANCEL | MB_ICONQUESTION,
-    ) {
-        IDYES => Some(true),
-        IDNO => Some(false),
-        _ => None,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | front,
+    ) == IDYES
+}
+
+/// ボタンに操作の名前を付けて尋ねる。押したボタンの位置（0 から）を返し、Esc や閉じるボタンなら
+/// `None`。`default` は Enter で押すボタンの位置。
+///
+/// `TaskDialogIndirect` は Common Controls 6（マニフェストで指定）にしか無いので、実行時に
+/// 読み込む（マニフェストの無いテスト用の実行ファイルが起動できなくならないように）。
+/// 使えないときは、はい・いいえの画面に読み替えて尋ねる（閉じられない画面を作らないように）。
+pub unsafe fn ask_choice(owner: HWND, text: &str, buttons: &[&str], default: usize) -> Option<usize> {
+    match task_choice(owner, text, buttons, default) {
+        Ok(choice) => choice,
+        Err(()) => {
+            log::warn!("ボタンに名前を付けた確認を出せないため、はい・いいえで尋ねます");
+            fallback_choice(owner, text, buttons, default)
+        }
     }
+}
+
+/// [`ask_choice`] の代わり。ボタンの意味は本文に書き足す。
+unsafe fn fallback_choice(owner: HWND, text: &str, buttons: &[&str], default: usize) -> Option<usize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDNO, IDYES, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_DEFBUTTON3, MB_ICONQUESTION, MB_YESNO,
+        MB_YESNOCANCEL,
+    };
+    let mut body = text.to_string();
+    body.push('\n');
+    for (name, label) in ["はい", "いいえ", "キャンセル"].iter().zip(buttons) {
+        body.push_str(&format!("\n「{name}」: {label}"));
+    }
+    let kind = if buttons.len() > 2 { MB_YESNOCANCEL } else { MB_YESNO };
+    let default = match default {
+        0 => MB_DEFBUTTON1,
+        1 => MB_DEFBUTTON2,
+        _ => MB_DEFBUTTON3,
+    };
+    let body = wide(&body);
+    let answer = MessageBoxW(
+        owner,
+        PCWSTR(body.as_ptr()),
+        w!("アタイの貼り付け"),
+        kind | default | MB_ICONQUESTION,
+    );
+    match answer {
+        IDYES => Some(0),
+        IDNO => Some(1),
+        _ => (buttons.len() > 2).then_some(2),
+    }
+}
+
+/// `TaskDialogIndirect` で尋ねる。画面を出せなければ `Err`。
+unsafe fn task_choice(
+    owner: HWND,
+    text: &str,
+    buttons: &[&str],
+    default: usize,
+) -> Result<Option<usize>, ()> {
+    use windows::core::{s, HRESULT};
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::UI::Controls::{
+        TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+    };
+    type TaskDialogFn = unsafe extern "system" fn(
+        *const TASKDIALOGCONFIG,
+        *mut i32,
+        *mut i32,
+        *mut BOOL,
+    ) -> HRESULT;
+    // IDCANCEL などと重ならない番号を付ける。
+    const FIRST_ID: i32 = 100;
+
+    let library = LoadLibraryW(w!("comctl32.dll")).map_err(|_| ())?;
+    let proc = GetProcAddress(library, s!("TaskDialogIndirect")).ok_or(())?;
+    let task_dialog: TaskDialogFn = std::mem::transmute(proc);
+
+    let title = wide("アタイの貼り付け");
+    let text = wide(text);
+    let labels: Vec<Vec<u16>> = buttons.iter().map(|label| wide(label)).collect();
+    let items: Vec<TASKDIALOG_BUTTON> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| TASKDIALOG_BUTTON {
+            nButtonID: FIRST_ID + i as i32,
+            pszButtonText: PCWSTR(label.as_ptr()),
+        })
+        .collect();
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszContent: PCWSTR(text.as_ptr()),
+        cButtons: items.len() as u32,
+        pButtons: items.as_ptr(),
+        nDefaultButton: FIRST_ID + default as i32,
+        ..Default::default()
+    };
+    let mut pressed = 0;
+    task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut())
+        .ok()
+        .map_err(|_| ())?;
+    Ok(usize::try_from(pressed - FIRST_ID)
+        .ok()
+        .filter(|&index| index < buttons.len()))
 }
 
 /// アプリの終了時に、画面を「保存せず・確かめずに」閉じさせるメッセージ。
@@ -175,6 +285,8 @@ pub enum Kind {
     NumberEdit,
     MultiEdit,
     ListBox,
+    /// 複数の行を選べる一覧（Ctrl・Shift と組み合わせる）。
+    MultiListBox,
     Button,
     DefaultButton,
     /// ページを切り替えるタブ（見出しの並びだけを使い、中身は同じ画面の上に出し分ける）。
@@ -356,7 +468,8 @@ pub unsafe fn create_owned_window(
 }
 
 /// メッセージループを回す（画面が閉じるまで戻らない）。Tab での移動、Enter で既定のボタン、
-/// Esc でキャンセルを、ダイアログと同じように扱う。
+/// Esc でキャンセルを、ダイアログと同じように扱う。タブのある画面では、Ctrl+Tab と
+/// Ctrl+Shift+Tab でタブを切り替える。
 pub unsafe fn run_message_loop(hwnd: HWND) {
     let mut msg = MSG::default();
     loop {
@@ -364,7 +477,7 @@ pub unsafe fn run_message_loop(hwnd: HWND) {
         if ret.0 <= 0 {
             break;
         }
-        if IsDialogMessageW(hwnd, &msg).as_bool() {
+        if switch_tab_by_key(hwnd, &msg) || IsDialogMessageW(hwnd, &msg).as_bool() {
             continue;
         }
         let _ = TranslateMessage(&msg);
@@ -372,10 +485,58 @@ pub unsafe fn run_message_loop(hwnd: HWND) {
     }
 }
 
+/// Ctrl+Tab・Ctrl+Shift+Tab なら、画面のタブを次・前に切り替えて `true` を返す。タブの無い画面と
+/// ほかのキーでは何もしない。
+unsafe fn switch_tab_by_key(hwnd: HWND, msg: &MSG) -> bool {
+    use windows::Win32::UI::Controls::{NMHDR, TCM_GETITEMCOUNT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetDlgCtrlID, IsChild, WM_KEYDOWN, WM_NOTIFY,
+    };
+    let down = |vk: u16| GetKeyState(i32::from(vk)) < 0;
+    if msg.message != WM_KEYDOWN
+        || msg.wParam.0 != usize::from(VK_TAB.0)
+        || !down(VK_CONTROL.0)
+        || down(VK_MENU.0)
+        || (msg.hwnd != hwnd && !IsChild(hwnd, msg.hwnd).as_bool())
+    {
+        return false;
+    }
+    let Ok(tabs) = FindWindowExW(hwnd, HWND::default(), w!("SysTabControl32"), PCWSTR::null())
+    else {
+        return false;
+    };
+    let count = SendMessageW(tabs, TCM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0.max(0) as usize;
+    if count == 0 {
+        return false;
+    }
+    let id = GetDlgCtrlID(tabs);
+    let step = if down(VK_SHIFT.0) { count - 1 } else { 1 };
+    // 今いる欄は隠れるので、先にタブへ移しておく。
+    let _ = SetFocus(tabs);
+    set_tab_index(hwnd, id, (tab_index(hwnd, id) + step) % count);
+    // TCM_SETCURSEL では通知が届かないので、クリックで切り替えたときと同じ通知を送る。
+    let header = NMHDR { hwndFrom: tabs, idFrom: id as usize, code: TCN_SELCHANGE };
+    SendMessageW(
+        hwnd,
+        WM_NOTIFY,
+        WPARAM(id as usize),
+        LPARAM(&header as *const NMHDR as isize),
+    );
+    true
+}
+
 /// マウスカーソルのあるモニター（トレイメニューを開いたモニター）の作業領域。
 pub unsafe fn cursor_work_area() -> RECT {
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
+    work_area_at(point)
+}
+
+/// `point` のあるモニター（無ければいちばん近いモニター）の作業領域。
+unsafe fn work_area_at(point: POINT) -> RECT {
     let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -393,28 +554,61 @@ pub unsafe fn cursor_work_area() -> RECT {
     }
 }
 
-/// 画面の大きさ（中身が 96 DPI 基準で `client_w` × `client_h`）を DPI に合わせて決め、
-/// 作業領域の中央に置く。
-pub unsafe fn place_window(hwnd: HWND, dpi: u32, client_w: i32, client_h: i32) {
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: scale(client_w, dpi),
-        bottom: scale(client_h, dpi),
-    };
+/// [`place_window`] で決めた中身の大きさ（96 DPI 基準）を、画面に覚えておくときの名前。
+const PROP_CLIENT_W: PCWSTR = w!("AtaiPasteClientW");
+const PROP_CLIENT_H: PCWSTR = w!("AtaiPasteClientH");
+
+/// 画面の枠（タイトルバーを含む）の幅と高さの合計。
+unsafe fn frame_size(dpi: u32) -> (i32, i32) {
+    let mut frame = RECT::default();
     let _ = AdjustWindowRectExForDpi(
-        &mut rect,
+        &mut frame,
         WINDOW_STYLE_FRAME,
         false,
         WINDOW_EX_STYLE::default(),
         dpi,
     );
-    let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+
+/// 画面の大きさ（中身が 96 DPI 基準で `client_w` × `client_h`）を DPI に合わせて決め、
+/// 作業領域の中央に置く。
+pub unsafe fn place_window(hwnd: HWND, dpi: u32, client_w: i32, client_h: i32) {
+    // 別の DPI のモニターへ移ったときに大きさを決め直せるよう、中身の大きさを覚えておく。
+    let _ = SetPropW(hwnd, PROP_CLIENT_W, HANDLE(client_w as isize as *mut core::ffi::c_void));
+    let _ = SetPropW(hwnd, PROP_CLIENT_H, HANDLE(client_h as isize as *mut core::ffi::c_void));
+    // 枠の太さは、`dpi` を小さくしていても（[`fit_dpi`]）、モニターの DPI で決まる。
+    let (frame_w, frame_h) = frame_size(GetDpiForWindow(hwnd));
+    let width = scale(client_w, dpi) + frame_w;
+    let height = scale(client_h, dpi) + frame_h;
     let work = cursor_work_area();
     let x = work.left + ((work.right - work.left - width) / 2).max(0);
     let y = work.top + ((work.bottom - work.top - height) / 2).max(0);
     let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/// 画面が作業領域に収まらないとき（小さい画面で表示の拡大率が大きいとき）は、収まる DPI まで
+/// 小さくして返す。返した値でフォントを作り、[`place_window`] と [`layout`] に渡す。
+pub unsafe fn fit_dpi(dpi: u32, client_w: i32, client_h: i32) -> u32 {
+    fit_dpi_in(cursor_work_area(), dpi, client_w, client_h)
+}
+
+/// [`fit_dpi`] の、収める作業領域を指定する版。
+unsafe fn fit_dpi_in(work: RECT, dpi: u32, client_w: i32, client_h: i32) -> u32 {
+    let (frame_w, frame_h) = frame_size(dpi);
+    let room_w = work.right - work.left - frame_w;
+    let room_h = work.bottom - work.top - frame_h;
+    let shrink = |dpi: u32, need: i32, room: i32| {
+        if need > room && room > 0 {
+            (i64::from(dpi) * i64::from(room) / i64::from(need)) as u32
+        } else {
+            dpi
+        }
+    };
+    let fitted = shrink(dpi, scale(client_w, dpi), room_w);
+    let fitted = shrink(fitted, scale(client_h, fitted), room_h);
+    // 文字が読めなくなるほどは小さくしない。
+    fitted.max(72.min(dpi))
 }
 
 /// 96 DPI 基準の長さを実際の DPI に合わせる。
@@ -481,6 +675,11 @@ pub unsafe fn create_controls(hwnd: HWND, items: &[Item], font: HFONT) {
                 LBS_NOTIFY as u32 | WS_VSCROLL.0 | WS_HSCROLL.0 | WS_TABSTOP.0,
                 WS_EX_CLIENTEDGE.0,
             ),
+            Kind::MultiListBox => (
+                w!("LISTBOX"),
+                LBS_NOTIFY as u32 | LBS_EXTENDEDSEL as u32 | WS_VSCROLL.0 | WS_HSCROLL.0 | WS_TABSTOP.0,
+                WS_EX_CLIENTEDGE.0,
+            ),
             Kind::Tabs => (w!("SysTabControl32"), WS_TABSTOP.0 | WS_CLIPSIBLINGS.0, 0),
             Kind::Button => (w!("BUTTON"), BS_PUSHBUTTON as u32 | WS_TABSTOP.0, 0),
             Kind::DefaultButton => (w!("BUTTON"), BS_DEFPUSHBUTTON as u32 | WS_TABSTOP.0, 0),
@@ -536,14 +735,34 @@ pub unsafe fn on_dpi_changed(
     old_font: HFONT,
 ) -> HFONT {
     let dpi = (wparam.0 & 0xFFFF) as u32;
-    let suggested = &*(lparam.0 as *const RECT);
+    let suggested = *(lparam.0 as *const RECT);
+    let mut left = suggested.left;
+    let mut width = suggested.right - suggested.left;
+    let mut height = suggested.bottom - suggested.top;
+    let mut dpi = dpi;
+    let client_w = GetPropW(hwnd, PROP_CLIENT_W).0 as isize as i32;
+    let client_h = GetPropW(hwnd, PROP_CLIENT_H).0 as isize as i32;
+    if client_w > 0 && client_h > 0 {
+        // 勧められた大きさは今の大きさを拡大・縮小したものなので、作業領域に収めるために小さく
+        // していた（[`fit_dpi`]）ときは合わない。移った先に合わせて決め直す。横の中心は
+        // 勧められた位置のままにする（ずれると、モニターの境目で行き来を繰り返すことがある）。
+        let center = POINT {
+            x: (suggested.left + suggested.right) / 2,
+            y: (suggested.top + suggested.bottom) / 2,
+        };
+        let (frame_w, frame_h) = frame_size(dpi);
+        dpi = fit_dpi_in(work_area_at(center), dpi, client_w, client_h);
+        width = scale(client_w, dpi) + frame_w;
+        height = scale(client_h, dpi) + frame_h;
+        left = center.x - width / 2;
+    }
     let _ = SetWindowPos(
         hwnd,
         None,
-        suggested.left,
+        left,
         suggested.top,
-        suggested.right - suggested.left,
-        suggested.bottom - suggested.top,
+        width,
+        height,
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
     let font = create_ui_font(dpi);
@@ -758,7 +977,8 @@ pub unsafe fn show_message(owner: HWND, text: &str, icon: MESSAGEBOX_STYLE) {
     MessageBoxW(owner, PCWSTR(text.as_ptr()), w!("アタイの貼り付け"), MB_OK | icon);
 }
 
-/// 誤りを知らせ、直すべきコントロールへ移る。
+/// 誤りを知らせ、直すべきコントロールへ移る。1 行の入力欄なら、すぐに打ち直せるよう中身を
+/// すべて選ぶ（複数行の欄は、続けて打って全部消してしまわないよう選ばない）。
 pub unsafe fn report_invalid(hwnd: HWND, id: i32, message: &str) {
     show_message(
         hwnd,
@@ -766,6 +986,23 @@ pub unsafe fn report_invalid(hwnd: HWND, id: i32, message: &str) {
         windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
     );
     focus(hwnd, id);
+    select_all(hwnd, id);
+}
+
+/// 1 行の入力欄の中身をすべて選ぶ。ほかのコントロールでは何もしない。
+unsafe fn select_all(hwnd: HWND, id: i32) {
+    use windows::Win32::UI::Controls::EM_SETSEL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, DLGC_HASSETSEL, GWL_STYLE, WM_GETDLGCODE,
+    };
+    let Ok(control) = GetDlgItem(hwnd, id) else {
+        return;
+    };
+    let code = SendMessageW(control, WM_GETDLGCODE, WPARAM(0), LPARAM(0)).0 as u32;
+    let multiline = GetWindowLongW(control, GWL_STYLE) as u32 & ES_MULTILINE as u32 != 0;
+    if code & DLGC_HASSETSEL != 0 && !multiline {
+        SendMessageW(control, EM_SETSEL, WPARAM(0), LPARAM(-1));
+    }
 }
 
 /// 数を読み、範囲内なら返す。

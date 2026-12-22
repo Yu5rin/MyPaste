@@ -642,7 +642,7 @@ pub const ACTIONS: [ActionInfo; 12] = [
         key: "paste_snippet",
         name: "定型文を貼り付け",
         value_label: Some("定型文の名前（定型文の画面の一覧に出ている名前）"),
-        hint: "登録した定型文を、一覧を出さずにすぐ貼り付けます。{date} などは貼り付けるときに置き換えます。名前が見つからないときは、画面に「なし」と出ます。",
+        hint: "登録した定型文を、一覧を出さずにすぐ貼り付けます。{date} などは貼り付けるときに置き換えます。名前が見つからないときは、画面に「定型文が見つかりません」と出ます。",
         uses_args: false,
         uses_transforms: false,
         uses_steps: false,
@@ -652,7 +652,7 @@ pub const ACTIONS: [ActionInfo; 12] = [
         key: "clipboard_history",
         name: "クリップボードの履歴から貼り付け",
         value_label: None,
-        hint: "最近コピーした文字の一覧を出し、選んだものを書式なしで貼り付けます（クリックか、矢印キーと Enter で選びます）。設定画面の「クリップボードの履歴」でも、一覧を出すキーや件数を決められます。",
+        hint: "最近コピーした文字の一覧を出し、選んだものを書式なしで貼り付けます（クリックか、矢印キーと Enter で選びます）。設定画面の「履歴の一覧」でも、一覧を出すキーや件数を決められます。",
         uses_args: false,
         uses_transforms: false,
         uses_steps: false,
@@ -1230,8 +1230,6 @@ pub fn find_conflict(
 /// 比べる（対象アプリが空ならすべてのアプリ。対象アプリが重ならない 2 つは重ならない）。
 /// `index` の割り当てが読めないときや、範囲の外のときは `None`。`index` の割り当て自身が
 /// 止めてあっても調べる（編集中の割り当てを確かめるため）。
-// 割り当ての画面で、重なりを知らせるのに使う（画面の担当が使う）。
-#[allow(dead_code)]
 pub fn find_trigger_conflict(settings: &[HotkeyRuleSetting], index: usize) -> Option<usize> {
     let subject = Rule::from_setting(settings.get(index)?).ok()?;
     settings
@@ -1244,6 +1242,15 @@ pub fn find_trigger_conflict(settings: &[HotkeyRuleSetting], index: usize) -> Op
             })
         })
         .map(|(i, _)| i)
+}
+
+/// 有効な割り当てどうしで、同じきっかけで同じアプリに効くいちばん前の組（0 から。上にあるほうが先）。
+pub fn first_overlap(settings: &[HotkeyRuleSetting]) -> Option<(usize, usize)> {
+    settings
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.enabled)
+        .find_map(|(i, _)| find_trigger_conflict(settings, i).map(|j| (i.min(j), i.max(j))))
 }
 
 #[cfg(test)]
@@ -1977,5 +1984,18 @@ mod tests {
             }
         );
         assert_eq!(describe(&rules[1]), "F9 → キーを送る「Ctrl+Alt+V, V, Enter」（EXCEL.EXE）");
+    }
+
+    #[test]
+    fn first_overlap_skips_disabled() {
+        let mut rules = vec![
+            setting("F9", "block", ""),
+            setting("Ctrl+Q", "block", ""),
+            setting("Ctrl+Q", "paste_plain", ""),
+        ];
+        assert_eq!(first_overlap(&rules), Some((1, 2)));
+        rules[1].enabled = false;
+        assert_eq!(first_overlap(&rules), None);
+        assert_eq!(first_overlap(&[]), None);
     }
 }

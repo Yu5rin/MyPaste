@@ -1,18 +1,20 @@
 //! 設定画面。
 //!
-//! トレイメニューの「設定...」から開く。5 つのタブ（ページ）に分けてあり、「OK」か「適用」を
+//! トレイメニューの「設定...」から開く。7 つのタブ（ページ）に分けてあり、「OK」か「適用」を
 //! 押すと `settings.json` に書き込み、メインスレッドへ [`TrayMessage::SettingsSaved`] を送って
 //! その場で反映させる（再起動は要らない）。「適用」は閉じずに保存する。保存していない変更が
 //! あるまま閉じようとしたら、確かめる。
 //!
 //! - 全般: 自動起動、更新の確認（起動時・起動している間の数時間おき）と、新しいバージョンが
-//!   見つかったときの動き、ログ（`log.txt`）、設定の書き出し・読み込み、既定値に戻す
-//! - 値貼り付け: 押すキー（Ctrl / Shift / Alt + キー）と、対象アプリ（プロセス名）
-//! - 入力モード: 表示の ON/OFF、位置、配色、表示時間とフェードアウトの時間（秒）、大きさ、
-//!   不透明度、全画面のアプリでは出さない（プレビュー付き）
-//! - クリップボードの履歴: ON/OFF、一覧を出す操作（キーの組み合わせ、Ctrl・Shift・Alt の
-//!   2 回押し）、一覧の見た目、残す件数、終了後も残すか、履歴に残さないアプリ、履歴の削除
-//! - アプリごとの入力: アプリに切り替えたときに、自動で入れる入力モード（日本語・英字）の一覧
+//!   見つかったときの動き、ログ（`log.txt`）、設定の書き出し・読み込み、既定値に戻す、使い方を開く
+//! - 値貼り付け: 押すキー（Ctrl / Shift / Alt / Win + キー）と、対象アプリ（実行ファイル名）
+//! - 入力モード: 表示の ON/OFF、切り替えたときの大きな表示（位置、配色、表示時間と
+//!   フェードアウトの時間（秒）、大きさ、不透明度。試しに表示できる）、全画面のアプリでは出さない
+//! - 小さな印: いまの入力モードを示す小さな印の位置、大きさ、不透明度、表示するとき
+//! - アプリ別の入力モード: アプリに切り替えたときに、自動で入れる入力モード（日本語・英字）の一覧
+//! - 履歴の一覧: クリップボードの履歴の ON/OFF、一覧を出す操作（キーの組み合わせ、
+//!   Ctrl・Shift・Alt の 2 回押し）、一覧の見た目
+//! - 履歴の保存: 残す件数、終了後も残すか、履歴に残さないアプリ、履歴の削除
 //!
 //! タブは見出しの並びだけを使い、すべてのコントロールを同じ画面の上に作って、選ばれた
 //! ページのものだけを見せる（[`show_page`]）。
@@ -33,10 +35,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows::Win32::UI::Controls::NMHDR;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, IsWindow,
+    GetDlgCtrlID, GetDlgItem, IsWindow,
     DefWindowProcW, DestroyWindow, PostQuitMessage, SetForegroundWindow, ShowWindow, WM_CLOSE,
     WM_NOTIFY,
     MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, SW_SHOW, SW_SHOWNORMAL, WM_COMMAND,
@@ -58,7 +60,7 @@ use crate::update_logic::UpdateMode;
 use crate::ui::{
     self, combo_index, get_text, is_checked, item, parse_in_range, report_invalid, set_checked,
     set_combo_index, set_text, show_message, wide, Item, Kind, SingleWindow, BN_CLICKED,
-    CBN_CLOSEUP, CBN_SELCHANGE,
+    CBN_CLOSEUP, CBN_SELCHANGE, EN_CHANGE, LBN_SELCHANGE,
 };
 use crate::{actions, ime_indicator, logging, process_picker, startup, TrayMessage};
 
@@ -115,8 +117,8 @@ const ID_CH_KEY_LABEL: i32 = 164;
 const ID_CH_PLUS: i32 = 165;
 const ID_CH_INTERVAL_LABEL: i32 = 166;
 const ID_CH_INTERVAL_UNIT: i32 = 167;
-
-
+const ID_HELP: i32 = 168;
+const ID_WIN: i32 = 169;
 const ID_APPLY: i32 = 170;
 const ID_TABS: i32 = 171;
 const ID_BADGE: i32 = 180;
@@ -139,60 +141,73 @@ const ID_AM_MODE: i32 = 196;
 const ID_AM_ADD: i32 = 197;
 const ID_AM_REMOVE: i32 = 198;
 
-/// 画面の中身の大きさ（96 DPI 基準）。ノート PC（1366x768、表示 125%）でも収まる大きさにする。
-const CLIENT_W: i32 = 500;
-const CLIENT_H: i32 = 472;
+/// 画面の中身の大きさ（96 DPI 基準）。ノート PC（1366x768、表示 150%）でも収まる大きさにする。
+const CLIENT_W: i32 = 560;
+const CLIENT_H: i32 = 424;
 
 /// タブの見出し（[`PAGES`] と同じ順）。
-const TAB_NAMES: [&str; 5] = ["全般", "値貼り付け", "入力モード", "クリップボードの履歴", "アプリごとの入力"];
+const TAB_NAMES: [&str; 7] = [
+    "全般",
+    "値貼り付け",
+    "入力モード",
+    "小さな印",
+    "アプリ別の入力モード",
+    "履歴の一覧",
+    "履歴の保存",
+];
 
 /// どのページでも出すもの（タブ。作る順が Tab キーで移る順になるので、最初に作る）。
-const HEAD: &[Item] = &[item(ID_TABS, Kind::Tabs, "", 8, 8, 484, 28)];
+const HEAD: &[Item] = &[item(ID_TABS, Kind::Tabs, "", 8, 8, 544, 28)];
 
 /// どのページでも出すもの（下のボタン。最後に作る）。
 const FOOT: &[Item] = &[
-    item(ID_SAVE, Kind::DefaultButton, "OK", 230, 432, 84, 28),
-    item(ID_CANCEL, Kind::Button, "キャンセル", 320, 432, 84, 28),
-    item(ID_APPLY, Kind::Button, "適用(&A)", 410, 432, 78, 28),
+    item(ID_SAVE, Kind::DefaultButton, "OK", 284, 384, 84, 28),
+    item(ID_CANCEL, Kind::Button, "キャンセル", 374, 384, 84, 28),
+    item(ID_APPLY, Kind::Button, "適用(&A)", 464, 384, 84, 28),
 ];
 
-// 見出しや枠など、ID で触らないものは 200 番台の通し番号にしている。
+// 見出しや枠など、ID で触らないものは 200 番台の通し番号にしている。欄と同じ行の見出し・単位は、
+// 欄と一緒に灰色にする（[`set_field_enabled`]）。
+//
+// ボタンのアクセスキー（かっこの中の文字）は、同じページと下のボタンで重ならないようにする。
 
 /// 「全般」のページ。
 const PAGE_GENERAL: &[Item] = &[
-    item(200, Kind::Group, "起動と更新", 12, 44, 476, 136),
-    item(ID_STARTUP, Kind::Check, "Windows の起動時に自動で実行する", 24, 64, 452, 22),
-    item(ID_UPDATE, Kind::Check, "起動時に新しいバージョンを確認する", 24, 90, 452, 22),
-    item(ID_UPDATE_PERIODIC, Kind::Check, "起動している間も 6 時間おきに確認する", 24, 116, 452, 22),
-    item(201, Kind::Label, "新しいバージョンが見つかったら", 24, 144, 210, 24),
-    item(ID_UPDATE_MODE, Kind::Combo, "", 238, 144, 200, 200),
-    item(202, Kind::Group, "ログ（トラブル調査用）", 12, 188, 476, 58),
-    item(ID_LOG, Kind::Check, "動作のログを保存する（log.txt）", 24, 211, 330, 22),
-    item(ID_OPEN_LOG, Kind::Button, "ログを開く(&L)", 376, 207, 100, 28),
-    item(203, Kind::Group, "設定の引っ越しとバックアップ", 12, 254, 476, 116),
-    item(204, Kind::Note, "設定・キー割り当て・定型文を 1 つのファイルにまとめます。新しい PC では、このアプリを置いてから「読み込む」を押します（履歴の中身は含みません）。", 24, 274, 452, 44),
-    item(ID_EXPORT, Kind::Button, "書き出す(&E)...", 24, 328, 120, 28),
-    item(ID_IMPORT, Kind::Button, "読み込む(&I)...", 150, 328, 120, 28),
-    item(ID_OPEN_FOLDER, Kind::Button, "設定フォルダーを開く(&F)", 306, 328, 170, 28),
-    item(ID_DEFAULTS, Kind::Button, "すべて既定値に戻す(&R)...", 12, 382, 190, 28),
+    item(200, Kind::Group, "起動と更新", 12, 42, 536, 128),
+    item(ID_STARTUP, Kind::Check, "Windows の起動時に自動で実行する", 24, 60, 512, 22),
+    item(ID_UPDATE, Kind::Check, "起動時に新しいバージョンを確認する", 24, 84, 512, 22),
+    item(ID_UPDATE_PERIODIC, Kind::Check, "起動している間も 6 時間おきに確認する", 24, 108, 512, 22),
+    item(201, Kind::Label, "新しいバージョンが見つかったら", 24, 134, 210, 24),
+    item(ID_UPDATE_MODE, Kind::Combo, "", 238, 134, 200, 200),
+    item(202, Kind::Group, "ログ（トラブル調査用）", 12, 174, 536, 54),
+    item(ID_LOG, Kind::Check, "動作のログを保存する（log.txt）", 24, 195, 370, 22),
+    item(ID_OPEN_LOG, Kind::Button, "ログを開く(&L)", 416, 192, 120, 28),
+    item(203, Kind::Group, "設定の引っ越しとバックアップ", 12, 232, 536, 108),
+    item(204, Kind::Note, "設定・キー割り当て・定型文を 1 つのファイルにまとめます。新しい PC では、このアプリを置いてから「読み込む」を押します（履歴の中身は含みません）。", 24, 252, 512, 42),
+    item(ID_EXPORT, Kind::Button, "書き出す(&E)...", 24, 300, 120, 28),
+    item(ID_IMPORT, Kind::Button, "読み込む(&I)...", 150, 300, 120, 28),
+    item(ID_OPEN_FOLDER, Kind::Button, "設定フォルダーを開く(&F)", 356, 300, 180, 28),
+    item(ID_DEFAULTS, Kind::Button, "すべて既定値に戻す(&R)...", 12, 348, 190, 28),
+    item(ID_HELP, Kind::Button, "使い方を開く(&P)", 408, 348, 140, 28),
 ];
 
 /// 「値貼り付け」のページ。
 const PAGE_REMAP: &[Item] = &[
-    item(210, Kind::Note, "対象アプリで下のキーを押すと、値貼り付け（Ctrl+Shift+V）を送ります。Excel で、書式を付けずに値だけを貼り付けるのに使います。", 16, 48, 468, 40),
-    item(211, Kind::Group, "押すキー", 12, 92, 476, 62),
-    item(ID_CTRL, Kind::Check, "Ctrl", 24, 116, 58, 22),
-    item(ID_SHIFT, Kind::Check, "Shift", 84, 116, 64, 22),
-    item(ID_ALT, Kind::Check, "Alt", 150, 116, 52, 22),
-    item(212, Kind::Label, "+", 206, 115, 16, 24),
-    item(ID_KEY, Kind::Combo, "", 226, 115, 110, 300),
-    item(213, Kind::Group, "対象アプリ", 12, 162, 476, 208),
-    item(214, Kind::Label, "プロセス名を 1 行に 1 つ（例: EXCEL.EXE）", 24, 184, 320, 24),
-    item(ID_PICK_APP, Kind::Button, "アプリを選ぶ(&B)...", 346, 182, 130, 28),
-    item(ID_APPS, Kind::MultiEdit, "", 24, 216, 452, 142),
+    item(210, Kind::Note, "対象アプリで下のキーを押すと、値貼り付け（Ctrl+Shift+V）を送ります。Excel で、書式を付けずに値だけを貼り付けるのに使います。", 16, 46, 528, 38),
+    item(211, Kind::Group, "押すキー", 12, 88, 536, 58),
+    item(ID_CTRL, Kind::Check, "Ctrl", 24, 111, 58, 22),
+    item(ID_SHIFT, Kind::Check, "Shift", 84, 111, 64, 22),
+    item(ID_ALT, Kind::Check, "Alt", 150, 111, 52, 22),
+    item(ID_WIN, Kind::Check, "Win", 204, 111, 56, 22),
+    item(212, Kind::Label, "+", 264, 110, 16, 24),
+    item(ID_KEY, Kind::Combo, "", 284, 110, 130, 300),
+    item(213, Kind::Group, "対象アプリ", 12, 152, 536, 224),
+    item(214, Kind::Label, "アプリの実行ファイル名を 1 行に 1 つ（例: EXCEL.EXE）", 24, 172, 366, 24),
+    item(ID_PICK_APP, Kind::Button, "アプリを選ぶ(&B)...", 396, 170, 140, 28),
+    item(ID_APPS, Kind::MultiEdit, "", 24, 204, 512, 160),
 ];
 
-/// 小さな印を出す場所の選択肢（出すかどうかは、チェックボックスで決める）。
+/// 小さな印を表示する位置の選択肢（表示するかどうかは、チェックボックスで決める）。
 const BADGE_PLACES: [(Badge, &str); 2] = [
     (Badge::Caret, "入力位置の横（分からないときはマウスの横）"),
     (Badge::Mouse, "マウスカーソルの横"),
@@ -200,106 +215,130 @@ const BADGE_PLACES: [(Badge, &str); 2] = [
 
 /// 「入力モード」のページ。
 const PAGE_IME: &[Item] = &[
-    item(ID_IME_ENABLED, Kind::Check, "入力モード（あ / A）を表示する（メニューの「入力モードの表示」と同じ）", 16, 48, 468, 22),
-    item(220, Kind::Group, "切り替えたとき", 12, 72, 476, 206),
-    item(ID_FLASH, Kind::Check, "切り替えたときに、画面に大きく表示する", 24, 92, 440, 22),
+    item(ID_IME_ENABLED, Kind::Check, "入力モード（あ / A）を表示する（メニューの「入力モードを表示する」と同じ）", 16, 44, 528, 22),
+    item(220, Kind::Group, "切り替えたとき", 12, 70, 536, 224),
+    item(ID_FLASH, Kind::Check, "切り替えたときに、画面に大きく表示する", 24, 90, 512, 22),
     item(221, Kind::Label, "表示する位置", 24, 118, 112, 24),
-    item(ID_POSITION, Kind::Combo, "", 140, 118, 170, 200),
-    item(222, Kind::Label, "配色", 24, 144, 112, 24),
-    item(ID_THEME, Kind::Combo, "", 140, 144, 170, 200),
-    item(223, Kind::Label, "表示時間", 24, 170, 112, 24),
-    item(ID_HOLD, Kind::Edit, "", 140, 170, 70, 24),
-    item(224, Kind::Label, "秒（0.1〜5）", 216, 170, 200, 24),
-    item(225, Kind::Label, "フェードアウト", 24, 196, 112, 24),
-    item(ID_FADE, Kind::Edit, "", 140, 196, 70, 24),
-    item(226, Kind::Label, "秒（0〜2。0 ですぐに消す）", 216, 196, 220, 24),
-    item(227, Kind::Label, "大きさ", 24, 222, 112, 24),
-    item(ID_SIZE, Kind::NumberEdit, "", 140, 222, 70, 24),
-    item(228, Kind::Label, "px（40〜600）", 216, 222, 150, 24),
-    item(229, Kind::Label, "不透明度", 24, 248, 112, 24),
-    item(ID_OPACITY, Kind::NumberEdit, "", 140, 248, 70, 24),
-    item(230, Kind::Label, "%（30〜100）", 216, 248, 150, 24),
-    item(ID_PREVIEW, Kind::Button, "プレビュー(&P)", 366, 246, 110, 28),
-    item(231, Kind::Group, "小さな印", 12, 280, 476, 122),
-    item(ID_BADGE_ENABLED, Kind::Check, "いまの入力モードを、小さな印で出す", 24, 298, 440, 22),
-    item(232, Kind::Label, "出す場所", 24, 322, 66, 24),
-    item(ID_BADGE, Kind::Combo, "", 92, 322, 262, 200),
-    item(233, Kind::Label, "大きさ", 364, 322, 44, 24),
-    item(ID_BADGE_SIZE, Kind::NumberEdit, "", 410, 322, 40, 24),
-    item(234, Kind::Label, "px", 454, 322, 24, 24),
-    item(235, Kind::Label, "出すとき", 24, 348, 66, 24),
-    item(ID_BADGE_WHEN, Kind::Combo, "", 92, 348, 210, 200),
-    item(ID_BADGE_HOLD, Kind::Edit, "", 308, 348, 32, 24),
-    item(236, Kind::Label, "秒", 344, 348, 16, 24),
-    item(237, Kind::Label, "不透明度", 366, 348, 56, 24),
-    item(ID_BADGE_OPACITY, Kind::NumberEdit, "", 424, 348, 34, 24),
-    item(238, Kind::Label, "%", 462, 348, 16, 24),
-    item(ID_BADGE_KEEP, Kind::Check, "入力位置では出し続ける", 24, 374, 170, 22),
-    item(ID_BADGE_IBEAM, Kind::Check, "マウスが I の形のときも出す", 200, 374, 284, 22),
-    item(ID_FULLSCREEN, Kind::Check, "全画面のアプリでは表示しない", 16, 404, 212, 22),
-    item(ID_NO_CAPTURE, Kind::Check, "スクリーンショット・画面共有に写さない", 232, 404, 252, 22),
+    item(ID_POSITION, Kind::Combo, "", 140, 118, 200, 200),
+    item(222, Kind::Label, "配色", 24, 146, 112, 24),
+    item(ID_THEME, Kind::Combo, "", 140, 146, 200, 200),
+    item(223, Kind::Label, "表示時間", 24, 174, 112, 24),
+    item(ID_HOLD, Kind::Edit, "", 140, 174, 70, 24),
+    item(224, Kind::Label, "秒（0.1〜5）", 216, 174, 300, 24),
+    item(225, Kind::Label, "フェードアウト", 24, 202, 112, 24),
+    item(ID_FADE, Kind::Edit, "", 140, 202, 70, 24),
+    item(226, Kind::Label, "秒（0〜2。0 ですぐに消す）", 216, 202, 300, 24),
+    item(227, Kind::Label, "大きさ", 24, 230, 112, 24),
+    item(ID_SIZE, Kind::NumberEdit, "", 140, 230, 70, 24),
+    item(228, Kind::Label, "px（40〜600）", 216, 230, 150, 24),
+    item(229, Kind::Label, "不透明度", 24, 258, 112, 24),
+    item(ID_OPACITY, Kind::NumberEdit, "", 140, 258, 70, 24),
+    item(230, Kind::Label, "%（30〜100）", 216, 258, 150, 24),
+    item(ID_PREVIEW, Kind::Button, "大きな表示を試す(&P)", 376, 256, 160, 28),
+    item(231, Kind::Group, "大きな表示と小さな印の両方", 12, 300, 536, 70),
+    item(ID_FULLSCREEN, Kind::Check, "全画面のアプリでは表示しない", 24, 318, 512, 22),
+    item(ID_NO_CAPTURE, Kind::Check, "スクリーンショット・画面共有に写さない", 24, 342, 512, 22),
 ];
 
-/// 「クリップボードの履歴」のページ。
-const PAGE_HISTORY: &[Item] = &[
-    item(ID_CH_ENABLED, Kind::Check, "コピーした文字や画像を履歴に残し、一覧から選んで貼り付ける", 16, 48, 468, 22),
-    item(240, Kind::Group, "一覧を出す操作", 12, 72, 476, 86),
-    item(241, Kind::Label, "操作", 24, 92, 100, 24),
-    item(ID_CH_TRIGGER, Kind::Combo, "", 128, 92, 348, 200),
-    // キーの組み合わせのときはキーの欄を、2 回押しのときは間隔の欄を、同じ行に出し分ける。
-    item(ID_CH_KEY_LABEL, Kind::Label, "キー", 24, 122, 100, 24),
-    item(ID_CH_CTRL, Kind::Check, "Ctrl", 128, 123, 54, 22),
-    item(ID_CH_SHIFT, Kind::Check, "Shift", 184, 123, 60, 22),
-    item(ID_CH_ALT, Kind::Check, "Alt", 246, 123, 48, 22),
-    item(ID_CH_WIN, Kind::Check, "Win", 296, 123, 52, 22),
-    item(ID_CH_PLUS, Kind::Label, "+", 350, 122, 14, 24),
-    item(ID_CH_KEY, Kind::Combo, "", 366, 122, 110, 300),
-    item(ID_CH_INTERVAL_LABEL, Kind::Label, "2 回押しの間隔", 24, 122, 100, 24),
-    item(ID_CH_INTERVAL, Kind::Edit, "", 128, 122, 70, 24),
-    item(ID_CH_INTERVAL_UNIT, Kind::Label, "秒以内（0.2〜1）", 204, 122, 200, 24),
-    item(242, Kind::Group, "一覧の見た目", 12, 162, 476, 110),
-    item(243, Kind::Label, "出す位置", 24, 182, 100, 24),
-    item(ID_CH_POSITION, Kind::Combo, "", 128, 182, 176, 200),
-    item(244, Kind::Label, "配色", 314, 182, 36, 24),
-    item(ID_CH_THEME, Kind::Combo, "", 352, 182, 124, 200),
-    item(245, Kind::Label, "幅（px）", 24, 212, 100, 24),
-    item(ID_CH_WIDTH, Kind::NumberEdit, "", 128, 212, 50, 24),
-    item(246, Kind::Label, "不透明度（%）", 196, 212, 90, 24),
-    item(ID_CH_OPACITY, Kind::NumberEdit, "", 288, 212, 44, 24),
-    item(247, Kind::Label, "1 ページの件数", 346, 212, 86, 24),
-    item(ID_CH_PAGE, Kind::NumberEdit, "", 436, 212, 40, 24),
-    item(ID_CH_KEEP_OPEN, Kind::Check, "貼り付けても、一覧を出したままにする（Esc で閉じる）", 24, 242, 452, 22),
-    item(248, Kind::Group, "履歴の保存", 12, 276, 476, 148),
-    item(249, Kind::Label, "残す件数", 24, 296, 100, 24),
-    item(ID_CH_MAX, Kind::NumberEdit, "", 128, 296, 70, 24),
-    item(250, Kind::Label, "件（10〜10000）", 204, 296, 110, 24),
-    item(ID_CH_CLEAR, Kind::Button, "履歴をすべて削除(&D)...", 316, 294, 160, 28),
-    item(ID_CH_KEEP, Kind::Check, "アプリを終了しても履歴を残す（暗号化して保存）", 24, 324, 452, 22),
-    item(ID_CH_IMAGES, Kind::Check, "画像（スクリーンショットなど）も履歴に残す（合計 500 MB まで）", 24, 346, 452, 22),
-    item(ID_CH_MOVE_TOP, Kind::Check, "一覧から貼り付けたものを、いちばん上に移す", 24, 368, 452, 22),
-    item(251, Kind::Label, "履歴に残さないアプリ", 24, 394, 130, 24),
-    item(ID_CH_EXCLUDE, Kind::Edit, "", 158, 394, 208, 24),
-    item(ID_CH_PICK_EXCLUDE, Kind::Button, "アプリを選ぶ...", 372, 392, 104, 28),
+/// 「小さな印」のページ。
+const PAGE_BADGE: &[Item] = &[
+    item(232, Kind::Group, "小さな印", 12, 44, 536, 246),
+    item(ID_BADGE_ENABLED, Kind::Check, "いまの入力モードを、小さな印で表示する", 24, 64, 512, 22),
+    item(233, Kind::Label, "表示する位置", 24, 92, 112, 24),
+    item(ID_BADGE, Kind::Combo, "", 140, 92, 320, 200),
+    item(234, Kind::Label, "大きさ", 24, 120, 112, 24),
+    item(ID_BADGE_SIZE, Kind::NumberEdit, "", 140, 120, 70, 24),
+    item(235, Kind::Label, "px（12〜48）", 216, 120, 300, 24),
+    item(236, Kind::Label, "不透明度", 24, 148, 112, 24),
+    item(ID_BADGE_OPACITY, Kind::NumberEdit, "", 140, 148, 70, 24),
+    item(237, Kind::Label, "%（20〜100）", 216, 148, 300, 24),
+    item(238, Kind::Label, "表示するとき", 24, 176, 112, 24),
+    item(ID_BADGE_WHEN, Kind::Combo, "", 140, 176, 240, 200),
+    item(239, Kind::Label, "表示時間", 24, 204, 112, 24),
+    item(ID_BADGE_HOLD, Kind::Edit, "", 140, 204, 70, 24),
+    item(240, Kind::Label, "秒（0.2〜10。「出し続ける」では使いません）", 216, 204, 320, 24),
+    item(ID_BADGE_KEEP, Kind::Check, "入力位置では出し続ける（「おまかせ」のとき）", 24, 232, 512, 22),
+    item(ID_BADGE_IBEAM, Kind::Check, "マウスカーソルが I の形のときも表示する（「おまかせ」のとき）", 24, 256, 512, 22),
+    item(241, Kind::Note, "「入力モード」タブの「入力モード（あ / A）を表示する」が ON のときに使えます。", 16, 300, 528, 36),
 ];
 
-/// 「アプリごとの入力」のページ。
+/// 「アプリ別の入力モード」のページ。
 const PAGE_APP_MODES: &[Item] = &[
-    item(ID_AM_ENABLED, Kind::Check, "アプリに切り替えたときに、入力モードを自動で切り替える", 16, 48, 468, 22),
-    item(260, Kind::Note, "下の一覧のアプリに切り替えると、選んだ入力モードにします。切り替えたあとは自由に変えられ、そのアプリから離れて戻ってきたときに、また切り替えます。入力モードの表示を OFF にしていても使えます。", 16, 74, 468, 58),
-    item(261, Kind::Group, "アプリと入力モード", 12, 136, 476, 288),
-    item(ID_AM_LIST, Kind::ListBox, "", 24, 156, 452, 146),
-    item(262, Kind::Label, "アプリ", 24, 312, 70, 24),
-    item(ID_AM_APP, Kind::Edit, "", 98, 312, 226, 24),
-    item(ID_AM_PICK, Kind::Button, "アプリを選ぶ...", 330, 310, 146, 28),
-    item(263, Kind::Label, "入力モード", 24, 344, 70, 24),
-    item(ID_AM_MODE, Kind::Combo, "", 98, 344, 226, 200),
-    item(ID_AM_ADD, Kind::Button, "追加", 330, 342, 70, 28),
-    item(ID_AM_REMOVE, Kind::Button, "削除", 406, 342, 70, 28),
-    item(264, Kind::Note, "同じアプリを追加すると、入力モードを置き換えます。管理者として実行しているアプリなど、切り替えられないアプリもあります。", 24, 378, 452, 40),
+    item(ID_AM_ENABLED, Kind::Check, "アプリに切り替えたときに、入力モードを自動で切り替える", 16, 44, 528, 22),
+    item(260, Kind::Note, "下の一覧のアプリに切り替えると、選んだ入力モードにします。切り替えたあとは自由に変えられ、そのアプリから離れて戻ってきたときに、また切り替えます。入力モードの表示を OFF にしていても使えます。", 16, 70, 528, 52),
+    item(261, Kind::Group, "アプリと入力モード", 12, 124, 536, 252),
+    item(ID_AM_LIST, Kind::ListBox, "", 24, 144, 512, 106),
+    item(262, Kind::Label, "実行ファイル名", 24, 258, 90, 24),
+    item(ID_AM_APP, Kind::Edit, "", 118, 258, 262, 24),
+    item(ID_AM_PICK, Kind::Button, "アプリを選ぶ(&B)...", 386, 256, 150, 28),
+    item(263, Kind::Label, "入力モード", 24, 290, 90, 24),
+    item(ID_AM_MODE, Kind::Combo, "", 118, 290, 262, 200),
+    item(ID_AM_ADD, Kind::Button, "追加(&N)", 386, 288, 72, 28),
+    item(ID_AM_REMOVE, Kind::Button, "削除(&D)", 464, 288, 72, 28),
+    item(264, Kind::Note, "一覧の行を選ぶと、下の欄に入ります。入力モードを変えて「追加」を押すと、置き換えます。管理者として実行しているアプリなど、切り替えられないアプリもあります。", 24, 322, 512, 50),
+];
+
+/// 「履歴の一覧」のページ。
+const PAGE_HISTORY: &[Item] = &[
+    item(ID_CH_ENABLED, Kind::Check, "コピーした文字や画像を履歴に残し、一覧から選んで貼り付ける", 16, 44, 528, 22),
+    item(270, Kind::Group, "一覧を出す操作", 12, 70, 536, 86),
+    item(271, Kind::Label, "操作", 24, 90, 112, 24),
+    item(ID_CH_TRIGGER, Kind::Combo, "", 140, 90, 396, 200),
+    // キーの組み合わせのときはキーの欄を、2 回押しのときは間隔の欄を、同じ行に出し分ける。
+    item(ID_CH_KEY_LABEL, Kind::Label, "キー", 24, 120, 112, 24),
+    item(ID_CH_CTRL, Kind::Check, "Ctrl", 140, 121, 58, 22),
+    item(ID_CH_SHIFT, Kind::Check, "Shift", 200, 121, 64, 22),
+    item(ID_CH_ALT, Kind::Check, "Alt", 266, 121, 52, 22),
+    item(ID_CH_WIN, Kind::Check, "Win", 320, 121, 56, 22),
+    item(ID_CH_PLUS, Kind::Label, "+", 380, 120, 16, 24),
+    item(ID_CH_KEY, Kind::Combo, "", 400, 120, 136, 300),
+    item(ID_CH_INTERVAL_LABEL, Kind::Label, "2 回押しの間隔", 24, 120, 112, 24),
+    item(ID_CH_INTERVAL, Kind::Edit, "", 140, 120, 70, 24),
+    item(ID_CH_INTERVAL_UNIT, Kind::Label, "秒以内（0.2〜1）", 216, 120, 300, 24),
+    item(272, Kind::Group, "一覧の見た目", 12, 162, 536, 194),
+    item(273, Kind::Label, "表示する位置", 24, 182, 112, 24),
+    item(ID_CH_POSITION, Kind::Combo, "", 140, 182, 240, 200),
+    item(274, Kind::Label, "配色", 24, 210, 112, 24),
+    item(ID_CH_THEME, Kind::Combo, "", 140, 210, 240, 200),
+    item(275, Kind::Label, "幅", 24, 238, 112, 24),
+    item(ID_CH_WIDTH, Kind::NumberEdit, "", 140, 238, 70, 24),
+    item(276, Kind::Label, "px（200〜600）", 216, 238, 300, 24),
+    item(277, Kind::Label, "不透明度", 24, 266, 112, 24),
+    item(ID_CH_OPACITY, Kind::NumberEdit, "", 140, 266, 70, 24),
+    item(278, Kind::Label, "%（30〜100）", 216, 266, 300, 24),
+    item(279, Kind::Label, "1 ページの件数", 24, 294, 112, 24),
+    item(ID_CH_PAGE, Kind::NumberEdit, "", 140, 294, 70, 24),
+    item(280, Kind::Label, "件（10〜40）", 216, 294, 300, 24),
+    item(ID_CH_KEEP_OPEN, Kind::Check, "貼り付けても、一覧を出したままにする（Esc で閉じる）", 24, 324, 512, 22),
+];
+
+/// 「履歴の保存」のページ。
+const PAGE_HISTORY_SAVE: &[Item] = &[
+    item(281, Kind::Group, "残すもの", 12, 44, 536, 130),
+    item(282, Kind::Label, "残す件数", 24, 64, 112, 24),
+    item(ID_CH_MAX, Kind::NumberEdit, "", 140, 64, 70, 24),
+    item(283, Kind::Label, "件（10〜10000）", 216, 64, 140, 24),
+    item(ID_CH_CLEAR, Kind::Button, "履歴をすべて削除(&D)...", 366, 62, 170, 28),
+    item(ID_CH_KEEP, Kind::Check, "アプリを終了しても履歴を残す（暗号化して保存）", 24, 94, 512, 22),
+    item(ID_CH_IMAGES, Kind::Check, "画像（スクリーンショットなど）も履歴に残す（合計 500 MB まで）", 24, 118, 512, 22),
+    item(ID_CH_MOVE_TOP, Kind::Check, "一覧から貼り付けたものを、いちばん上に移す", 24, 142, 512, 22),
+    item(284, Kind::Group, "履歴に残さないアプリ", 12, 180, 536, 148),
+    item(285, Kind::Label, "アプリの実行ファイル名を 1 行に 1 つ（例: EXCEL.EXE）", 24, 200, 366, 24),
+    item(ID_CH_PICK_EXCLUDE, Kind::Button, "アプリを選ぶ(&B)...", 396, 198, 140, 28),
+    item(ID_CH_EXCLUDE, Kind::MultiEdit, "", 24, 232, 512, 84),
+    item(286, Kind::Note, "「履歴の一覧」タブの「コピーした文字や画像を履歴に残し…」が ON のときに使えます（「履歴をすべて削除」は、いつでも使えます）。", 16, 336, 528, 38),
 ];
 
 /// ページ（[`TAB_NAMES`] と同じ順）。
-const PAGES: [&[Item]; 5] = [PAGE_GENERAL, PAGE_REMAP, PAGE_IME, PAGE_HISTORY, PAGE_APP_MODES];
+const PAGES: [&[Item]; 7] = [
+    PAGE_GENERAL,
+    PAGE_REMAP,
+    PAGE_IME,
+    PAGE_BADGE,
+    PAGE_APP_MODES,
+    PAGE_HISTORY,
+    PAGE_HISTORY_SAVE,
+];
 
 /// すべてのコントロール（作る順 = Tab キーで移る順）。
 fn all_items() -> Vec<Item> {
@@ -317,14 +356,35 @@ fn page_of(id: i32) -> Option<usize> {
 
 /// 選ばれているタブのページだけを見せる。
 unsafe fn show_page(hwnd: HWND, index: usize) {
+    // 隠すページの欄にいたら、タブへ移る（見えない欄にキーの入力が届かないように）。
+    if page_of(GetDlgCtrlID(GetFocus())).is_some_and(|page| page != index) {
+        ui::focus(hwnd, ID_TABS);
+    }
     for (i, page) in PAGES.iter().enumerate() {
         for item in page.iter() {
             ui::set_visible(hwnd, item.id, i == index);
         }
     }
-    if index == 3 {
-        // 履歴のページは、出す操作に合わせてキーの欄・間隔の欄を出し分ける。
+    if page_of(ID_CH_TRIGGER) == Some(index) {
+        // 履歴の一覧のページは、出す操作に合わせてキーの欄・間隔の欄を出し分ける。
         update_history_fields(hwnd);
+    }
+}
+
+/// 欄を使える・使えない（灰色）にする。同じ行の見出しと単位も一緒に灰色にする。
+unsafe fn set_field_enabled(hwnd: HWND, id: i32, enabled: bool) {
+    ui::set_enabled(hwnd, id, enabled);
+    let Some(page) = page_of(id).map(|page| PAGES[page]) else {
+        return;
+    };
+    let Some(field) = page.iter().find(|item| item.id == id) else {
+        return;
+    };
+    // 同じ行でも、ボタンは見出しより少し上に置いている。
+    for label in page.iter().filter(|item| matches!(item.kind, Kind::Label)) {
+        if (label.y - field.y).abs() < 6 {
+            ui::set_enabled(hwnd, label.id, enabled);
+        }
     }
 }
 
@@ -378,7 +438,7 @@ struct Context {
     font: HFONT,
     /// 開いたとき（最後に保存・適用したとき）の、欄の中身の控え。
     baseline: String,
-    /// 「アプリごとの入力」の一覧（画面の一覧と同じ順）。
+    /// 「アプリ別の入力モード」の一覧（画面の一覧と同じ順）。
     app_modes: Vec<AppModeRule>,
 }
 
@@ -415,7 +475,7 @@ unsafe fn thread_main(tx: Sender<TrayMessage>, settings: Settings, startup: bool
         show_message(HWND::default(), "設定画面を開けませんでした。", MB_ICONERROR);
         return;
     };
-    let dpi = GetDpiForWindow(hwnd);
+    let dpi = ui::fit_dpi(GetDpiForWindow(hwnd), CLIENT_W, CLIENT_H);
     let font = ui::create_ui_font(dpi);
     let form = Form::from_settings(&settings, startup);
     CONTEXT.with(|c| {
@@ -467,6 +527,7 @@ unsafe fn fill_form(hwnd: HWND, form: &Form) {
     set_checked(hwnd, ID_CTRL, form.hotkey.ctrl);
     set_checked(hwnd, ID_SHIFT, form.hotkey.shift);
     set_checked(hwnd, ID_ALT, form.hotkey.alt);
+    set_checked(hwnd, ID_WIN, form.hotkey.win);
     let key_index = KEYS.iter().position(|(_, vk)| *vk == form.hotkey.vk).unwrap_or(1);
     set_combo_index(hwnd, ID_KEY, key_index);
     set_text(hwnd, ID_APPS, &remap_logic::apps_to_text(&form.target_apps));
@@ -504,6 +565,7 @@ unsafe fn fill_form(hwnd: HWND, form: &Form) {
     );
     let mode_index = UpdateMode::ALL.iter().position(|(m, _, _)| *m == form.update_mode).unwrap_or(0);
     set_combo_index(hwnd, ID_UPDATE_MODE, mode_index);
+    update_update_fields(hwnd);
     set_checked(hwnd, ID_LOG, form.log);
     fill_history(hwnd, &form.history);
     update_ime_fields(hwnd);
@@ -514,7 +576,7 @@ unsafe fn fill_form(hwnd: HWND, form: &Form) {
     update_app_mode_fields(hwnd);
 }
 
-/// 「アプリごとの入力」の一覧を置き換え、画面の一覧に出す。`select` は選んでおく行。
+/// 「アプリ別の入力モード」の一覧を置き換え、画面の一覧に出す。`select` は選んでおく行。
 unsafe fn set_app_modes(hwnd: HWND, rules: Vec<AppModeRule>, select: Option<usize>) {
     let labels: Vec<String> = rules.iter().map(AppModeRule::label).collect();
     ui::set_list_items(hwnd, ID_AM_LIST, &labels, select);
@@ -525,17 +587,45 @@ unsafe fn set_app_modes(hwnd: HWND, rules: Vec<AppModeRule>, select: Option<usiz
     });
 }
 
-/// 「アプリごとの入力」の一覧（画面に出しているもの）。
+/// 「アプリ別の入力モード」の一覧（画面に出しているもの）。
 fn app_modes() -> Vec<AppModeRule> {
     CONTEXT.with(|c| c.borrow().as_ref().map(|context| context.app_modes.clone()).unwrap_or_default())
 }
 
-/// アプリごとの入力モードを使わないときは、一覧と入力の欄を使えなくする。
+/// アプリ別の入力モードを使わないときは、一覧と入力の欄を使えなくする。「削除」は、一覧の行を
+/// 選んでいるときだけ使える。
 unsafe fn update_app_mode_fields(hwnd: HWND) {
     let on = is_checked(hwnd, ID_AM_ENABLED);
-    for id in [ID_AM_LIST, ID_AM_APP, ID_AM_PICK, ID_AM_MODE, ID_AM_ADD, ID_AM_REMOVE] {
-        ui::set_enabled(hwnd, id, on);
+    for id in [ID_AM_LIST, ID_AM_APP, ID_AM_PICK, ID_AM_MODE, ID_AM_ADD] {
+        set_field_enabled(hwnd, id, on);
     }
+    ui::set_enabled(hwnd, ID_AM_REMOVE, on && ui::list_index(hwnd, ID_AM_LIST).is_some());
+}
+
+/// 一覧で選んでいるアプリと入力モードを、下の欄に入れる。選んでいなければアプリの欄を空にする。
+unsafe fn fill_app_mode_inputs(hwnd: HWND) {
+    let rule = ui::list_index(hwnd, ID_AM_LIST).and_then(|i| app_modes().get(i).cloned());
+    let Some(rule) = rule else {
+        set_text(hwnd, ID_AM_APP, "");
+        return;
+    };
+    set_text(hwnd, ID_AM_APP, &rule.app);
+    let mode_index = AppImeMode::ALL.iter().position(|(m, _, _)| *m == rule.mode).unwrap_or(0);
+    set_combo_index(hwnd, ID_AM_MODE, mode_index);
+}
+
+/// 更新をどちらも確認しないときは、見つかったときの動きを選べなくする。
+unsafe fn update_update_fields(hwnd: HWND) {
+    let on = is_checked(hwnd, ID_UPDATE) || is_checked(hwnd, ID_UPDATE_PERIODIC);
+    set_field_enabled(hwnd, ID_UPDATE_MODE, on);
+}
+
+/// 「アプリ別の入力モード」の欄（アプリか入力モード）に入力しているところか。
+unsafe fn editing_app_mode(hwnd: HWND) -> bool {
+    let focus = GetFocus();
+    [ID_AM_APP, ID_AM_MODE]
+        .iter()
+        .any(|&id| GetDlgItem(hwnd, id).is_ok_and(|control| control == focus))
 }
 
 /// 「追加」: 入力したアプリを、選んだ入力モードで一覧に足す（すでにあれば入力モードを置き換える）。
@@ -543,11 +633,12 @@ unsafe fn on_add_app_mode(hwnd: HWND) {
     let mode = selected_app_mode(hwnd);
     let mut rules = app_modes();
     let Some(index) = ime_logic::add_app_mode_rule(&mut rules, &get_text(hwnd, ID_AM_APP), mode) else {
-        report_invalid(hwnd, ID_AM_APP, "アプリのプロセス名を入力してください（例: EXCEL.EXE）。");
+        report_invalid(hwnd, ID_AM_APP, "アプリの実行ファイル名を入力してください（例: EXCEL.EXE）。");
         return;
     };
     set_app_modes(hwnd, rules, Some(index));
     set_text(hwnd, ID_AM_APP, "");
+    update_app_mode_fields(hwnd);
     ui::focus(hwnd, ID_AM_APP);
 }
 
@@ -561,17 +652,20 @@ unsafe fn on_remove_app_mode(hwnd: HWND) {
     rules.remove(index);
     let select = (!rules.is_empty()).then(|| index.min(rules.len() - 1));
     set_app_modes(hwnd, rules, select);
+    // 消したアプリが欄に残っていると「まだ追加していない」ことになるので、欄も合わせる。
+    fill_app_mode_inputs(hwnd);
     ui::focus(hwnd, ID_AM_LIST);
+    update_app_mode_fields(hwnd);
 }
 
-/// 「アプリごとの入力」で選んでいる入力モード。
+/// 「アプリ別の入力モード」で選んでいる入力モード。
 unsafe fn selected_app_mode(hwnd: HWND) -> AppImeMode {
     combo_index(hwnd, ID_AM_MODE)
         .and_then(|i| AppImeMode::ALL.get(i))
         .map_or(AppImeMode::Japanese, |(m, _, _)| *m)
 }
 
-/// 「アプリごとの入力」の欄に入れたまま、まだ「追加」していないアプリがあれば、その説明を返す
+/// 「アプリ別の入力モード」の欄に入れたまま、まだ「追加」していないアプリがあれば、その説明を返す
 /// （「追加」を押し忘れたまま保存して、効かないと思われないように）。
 unsafe fn app_mode_not_added(hwnd: HWND) -> Option<String> {
     if !field_enabled(hwnd, ID_AM_APP) {
@@ -579,13 +673,18 @@ unsafe fn app_mode_not_added(hwnd: HWND) -> Option<String> {
     }
     let app = remap_logic::normalize_app(&get_text(hwnd, ID_AM_APP))?;
     let mode = selected_app_mode(hwnd);
-    let listed = app_modes().iter().any(|r| r.app == app && r.mode == mode);
-    (!listed).then(|| {
-        format!("「{app}」はまだ一覧に入っていません。「追加」を押すか、欄を空にしてください。")
-    })
+    match app_modes().iter().find(|r| r.app == app) {
+        Some(rule) if rule.mode == mode => None,
+        Some(_) => Some(format!(
+            "「{app}」の入力モードの変更は、まだ一覧に入っていません。「追加」を押すか、欄を空にしてください。"
+        )),
+        None => Some(format!(
+            "「{app}」はまだ一覧に入っていません。「追加」を押すか、欄を空にしてください。"
+        )),
+    }
 }
 
-/// 欄の中身の控え（保存していない変更があるかを調べるのに使う）。「アプリごとの入力」の一覧も含め、
+/// 欄の中身の控え（保存していない変更があるかを調べるのに使う）。「アプリ別の入力モード」の一覧も含め、
 /// 一覧に足す前の入力欄は含めない。
 unsafe fn form_snapshot(hwnd: HWND) -> String {
     let items: Vec<Item> = all_items()
@@ -601,23 +700,23 @@ unsafe fn update_ime_fields(hwnd: HWND) {
     let on = is_checked(hwnd, ID_IME_ENABLED);
     let flash = on && is_checked(hwnd, ID_FLASH);
     for id in [ID_POSITION, ID_THEME, ID_HOLD, ID_FADE, ID_SIZE, ID_OPACITY, ID_PREVIEW] {
-        ui::set_enabled(hwnd, id, flash);
+        set_field_enabled(hwnd, id, flash);
     }
     for id in [ID_FLASH, ID_FULLSCREEN, ID_NO_CAPTURE, ID_BADGE_ENABLED] {
-        ui::set_enabled(hwnd, id, on);
+        set_field_enabled(hwnd, id, on);
     }
     // 小さな印の出し方は、小さな印を出すときだけ使う。
     let on = on && is_checked(hwnd, ID_BADGE_ENABLED);
     for id in [ID_BADGE, ID_BADGE_SIZE, ID_BADGE_WHEN, ID_BADGE_OPACITY] {
-        ui::set_enabled(hwnd, id, on);
+        set_field_enabled(hwnd, id, on);
     }
     // 出しておく時間は「出し続ける」以外で、マウスカーソルの形は「おまかせ」のときに使う。
     let when = combo_index(hwnd, ID_BADGE_WHEN)
         .and_then(|i| BadgeWhen::ALL.get(i))
         .map_or(BadgeWhen::Auto, |(w, _, _)| *w);
-    ui::set_enabled(hwnd, ID_BADGE_HOLD, on && when != BadgeWhen::Always);
-    ui::set_enabled(hwnd, ID_BADGE_IBEAM, on && when == BadgeWhen::Auto);
-    ui::set_enabled(hwnd, ID_BADGE_KEEP, on && when == BadgeWhen::Auto);
+    set_field_enabled(hwnd, ID_BADGE_HOLD, on && when != BadgeWhen::Always);
+    set_field_enabled(hwnd, ID_BADGE_IBEAM, on && when == BadgeWhen::Auto);
+    set_field_enabled(hwnd, ID_BADGE_KEEP, on && when == BadgeWhen::Auto);
 }
 
 /// 今の欄の中身を「保存済みの状態」として覚える。
@@ -628,14 +727,45 @@ unsafe fn mark_clean(hwnd: HWND) {
             context.baseline = snapshot;
         }
     });
+    update_apply_button(hwnd);
 }
 
-/// 「キャンセル」・閉じるボタン・Esc: 保存していない変更があれば確かめてから閉じる。
-unsafe fn on_close(hwnd: HWND) {
+/// 保存していない変更があるか。「アプリ別の入力モード」の欄に入れたまま、まだ追加していないアプリも
+/// 変更とみなす（閉じるときに黙って捨てないように）。
+unsafe fn is_changed(hwnd: HWND) -> bool {
     let baseline = CONTEXT.with(|c| c.borrow().as_ref().map(|context| context.baseline.clone()));
-    let changed = baseline.is_some_and(|baseline| baseline != form_snapshot(hwnd));
-    if changed && !ui::ask_yes_no(hwnd, "保存していない変更があります。保存せずに閉じますか？") {
-        return;
+    baseline.is_some_and(|baseline| baseline != form_snapshot(hwnd))
+        || app_mode_not_added(hwnd).is_some()
+}
+
+/// 「適用」を、保存していない変更があるときだけ使えるようにする。
+unsafe fn update_apply_button(hwnd: HWND) {
+    let changed = is_changed(hwnd);
+    // 使えなくするボタンにいると、キーボードで操作できなくなるので「OK」へ移る。
+    if !changed && GetDlgItem(hwnd, ID_APPLY).is_ok_and(|control| control == GetFocus()) {
+        ui::focus(hwnd, ID_SAVE);
+    }
+    ui::set_enabled(hwnd, ID_APPLY, changed);
+}
+
+/// 「キャンセル」・閉じるボタン・Esc: 保存していない変更があれば、保存するか確かめてから閉じる。
+unsafe fn on_close(hwnd: HWND) {
+    if is_changed(hwnd) {
+        let choice = ui::ask_choice(
+            hwnd,
+            "保存していない変更があります。",
+            &["保存して閉じる", "保存せずに閉じる", "戻る"],
+            0,
+        );
+        // 尋ねている間に、アプリの終了で閉じられていることがある。
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        match choice {
+            Some(0) => return on_save(hwnd, true),
+            Some(1) => {}
+            _ => return,
+        }
     }
     let _ = DestroyWindow(hwnd);
 }
@@ -672,8 +802,7 @@ unsafe fn fill_history(hwnd: HWND, settings: &ClipboardHistorySettings) {
     set_checked(hwnd, ID_CH_MOVE_TOP, config.move_to_top);
     set_checked(hwnd, ID_CH_IMAGES, config.record_images);
     set_checked(hwnd, ID_CH_KEEP_OPEN, config.keep_open);
-    // 空白を含む名前は " で囲む（読むときに 1 つの名前として読めるように）。
-    set_text(hwnd, ID_CH_EXCLUDE, &remap_logic::apps_to_line(&config.exclude_apps));
+    set_text(hwnd, ID_CH_EXCLUDE, &remap_logic::apps_to_text(&config.exclude_apps));
     let theme_index = HistoryTheme::ALL.iter().position(|(t, _, _)| *t == config.theme).unwrap_or(0);
     set_combo_index(hwnd, ID_CH_THEME, theme_index);
     update_history_fields(hwnd);
@@ -688,7 +817,7 @@ unsafe fn update_history_fields(hwnd: HWND) {
     let uses_key = trigger == Trigger::Hotkey;
     // キーの欄と間隔の欄は同じ行にあり、出す操作に合わせて片方だけを見せる
     // （このページを出しているときだけ）。
-    let visible = ui::tab_index(hwnd, ID_TABS) == 3;
+    let visible = page_of(ID_CH_TRIGGER) == Some(ui::tab_index(hwnd, ID_TABS));
     for id in [ID_CH_KEY_LABEL, ID_CH_CTRL, ID_CH_SHIFT, ID_CH_ALT, ID_CH_WIN, ID_CH_PLUS, ID_CH_KEY] {
         ui::set_visible(hwnd, id, visible && uses_key);
         ui::set_enabled(hwnd, id, on);
@@ -712,7 +841,7 @@ unsafe fn update_history_fields(hwnd: HWND) {
         ID_CH_EXCLUDE,
         ID_CH_PICK_EXCLUDE,
     ] {
-        ui::set_enabled(hwnd, id, on);
+        set_field_enabled(hwnd, id, on);
     }
 }
 
@@ -791,13 +920,13 @@ unsafe fn read_history(hwnd: HWND) -> Result<ClipboardHistorySettings, (i32, Str
         u64::from(clip_history::MIN_WIDTH),
         u64::from(clip_history::MAX_WIDTH),
         "一覧の幅",
-        "ピクセル",
+        "px",
     )? as u32;
     let opacity = number(
         ID_CH_OPACITY,
         u64::from(clip_history::MIN_OPACITY),
         u64::from(clip_history::MAX_OPACITY),
-        "不透明度",
+        "一覧の不透明度",
         "%",
     )? as u32;
     let page_size = number(
@@ -842,12 +971,7 @@ unsafe fn read_form(hwnd: HWND) -> Result<Form, (i32, String)> {
         ctrl: is_checked(hwnd, ID_CTRL),
         shift: is_checked(hwnd, ID_SHIFT),
         alt: is_checked(hwnd, ID_ALT),
-        // 値貼り付けの画面には Win の欄が無い。settings.json で指定されていれば残す。
-        win: CONTEXT.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|context| Hotkey::from_setting(&context.settings.remap.hotkey).0.win)
-        }),
+        win: is_checked(hwnd, ID_WIN),
         vk,
     };
     hotkey.validate().map_err(|e| (ID_KEY, e))?;
@@ -926,7 +1050,7 @@ unsafe fn read_ime_params(hwnd: HWND) -> Result<Params, (i32, String)> {
         .ok_or_else(|| {
             (
                 ID_OPACITY,
-                format!("不透明度は {OPACITY_MIN}〜{OPACITY_MAX} の数で入力してください。"),
+                format!("大きな表示の不透明度は {OPACITY_MIN}〜{OPACITY_MAX} の数で入力してください。"),
             )
         })
     })?;
@@ -966,7 +1090,7 @@ unsafe fn read_ime_params(hwnd: HWND) -> Result<Params, (i32, String)> {
             (
                 ID_BADGE_HOLD,
                 format!(
-                    "小さな印を出しておく時間は {}〜{} 秒で入力してください。",
+                    "小さな印の表示時間は {}〜{} 秒で入力してください。",
                     ime_logic::format_seconds(ime_logic::BADGE_HOLD_MS_MIN),
                     ime_logic::format_seconds(ime_logic::BADGE_HOLD_MS_MAX)
                 ),
@@ -1057,7 +1181,7 @@ unsafe fn read_size(hwnd: HWND) -> Result<u32, (i32, String)> {
         .ok_or_else(|| {
             (
                 ID_SIZE,
-                format!("大きさは {SIZE_MIN}〜{SIZE_MAX} の数で入力してください。"),
+                format!("大きな表示の大きさは {SIZE_MIN}〜{SIZE_MAX} の数で入力してください。"),
             )
         })
 }
@@ -1072,7 +1196,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             {
                 update_history_fields(hwnd);
             }
-            if id == ID_BADGE_WHEN && code == CBN_SELCHANGE {
+            if id == ID_BADGE_WHEN && (code == CBN_SELCHANGE || code == CBN_CLOSEUP) {
                 update_ime_fields(hwnd);
             }
             if (id == ID_IME_ENABLED || id == ID_FLASH || id == ID_BADGE_ENABLED)
@@ -1083,8 +1207,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if id == ID_AM_ENABLED && code == BN_CLICKED {
                 update_app_mode_fields(hwnd);
             }
+            if id == ID_AM_LIST && code == LBN_SELCHANGE {
+                fill_app_mode_inputs(hwnd);
+                update_app_mode_fields(hwnd);
+            }
+            if (id == ID_UPDATE || id == ID_UPDATE_PERIODIC) && code == BN_CLICKED {
+                update_update_fields(hwnd);
+            }
             if code == BN_CLICKED {
                 match id {
+                    // Enter は「OK」として届く。アプリを入力しているところなら「追加」にする。
+                    // 欄に足していないアプリがあるときだけ「追加」にする（空なら「OK」のまま）。
+                    ID_SAVE if editing_app_mode(hwnd) && app_mode_not_added(hwnd).is_some() => {
+                        on_add_app_mode(hwnd)
+                    }
                     ID_SAVE => on_save(hwnd, true),
                     ID_APPLY => on_save(hwnd, false),
                     ID_CANCEL => on_close(hwnd),
@@ -1100,8 +1236,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_AM_PICK => on_pick_app(hwnd, ID_AM_APP),
                     ID_AM_ADD => on_add_app_mode(hwnd),
                     ID_AM_REMOVE => on_remove_app_mode(hwnd),
+                    ID_HELP => on_help(),
                     _ => {}
                 }
+            }
+            // CBN_SELCHANGE と LBN_SELCHANGE は同じ値。
+            if matches!(code, BN_CLICKED | CBN_SELCHANGE | CBN_CLOSEUP | EN_CHANGE)
+                && IsWindow(hwnd).as_bool()
+            {
+                update_apply_button(hwnd);
             }
             LRESULT(0)
         }
@@ -1141,26 +1284,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// 「選ぶ...」: 開いているアプリの一覧からプロセス名を選び、`id` の欄に足す。
+/// 「アプリを選ぶ...」: 開いているアプリの一覧から選び、実行ファイル名を `id` の欄に足す。
 unsafe fn on_pick_app(hwnd: HWND, id: i32) {
-    let Some(name) = process_picker::choose(hwnd) else {
-        return;
-    };
-    if !IsWindow(hwnd).as_bool() {
+    // アプリ別の入力モードは 1 つずつ足すので、1 つだけ選ぶ。
+    let names = process_picker::choose(hwnd, id != ID_AM_APP);
+    if names.is_empty() || !IsWindow(hwnd).as_bool() {
         return;
     }
     if id == ID_AM_APP {
-        // アプリごとの入力は 1 つずつ足すので、選んだアプリで置き換える。
-        set_text(hwnd, id, &name);
+        set_text(hwnd, id, &names[0]);
         ui::focus(hwnd, ID_AM_MODE);
         return;
     }
-    let apps = remap_logic::add_app(&get_text(hwnd, id), &name);
-    let text = if id == ID_APPS {
-        remap_logic::apps_to_text(&apps)
-    } else {
-        remap_logic::apps_to_line(&apps)
-    };
+    let mut text = get_text(hwnd, id);
+    for name in &names {
+        text = remap_logic::apps_to_text(&remap_logic::add_app(&text, name));
+    }
     set_text(hwnd, id, &text);
     ui::focus(hwnd, id);
 }
@@ -1201,7 +1340,7 @@ unsafe fn on_save(hwnd: HWND, close: bool) {
     if settings.clipboard_history.keep_after_exit
         && form.history.enabled
         && !form.history.keep_after_exit
-        && !ui::ask_yes_no(
+        && !ui::ask_danger(
             hwnd,
             "「アプリを終了しても履歴を残す」を OFF にすると、保存してある履歴\
              （ピン留めしたものを含む）は消えます。よろしいですか？",
@@ -1357,9 +1496,9 @@ fn history_conflict_with(
     })
 }
 
-/// 「履歴を消す」: 覚えている履歴と、保存した履歴を消す。
+/// 「履歴をすべて削除...」: 覚えている履歴と、保存した履歴を消す。
 unsafe fn on_clear_history(hwnd: HWND) {
-    if ui::ask_yes_no(hwnd, "クリップボードの履歴をすべて削除しますか？\n\nピン留めしたものは残ります。削除した履歴は元に戻せません。") {
+    if ui::ask_danger(hwnd, "クリップボードの履歴をすべて削除しますか？\n\nピン留めしたものは残ります。削除した履歴は元に戻せません。") {
         actions::clear_history();
         show_message(hwnd, "クリップボードの履歴を削除しました。", MB_ICONINFORMATION);
     }
@@ -1426,13 +1565,18 @@ unsafe fn on_import(hwnd: HWND) {
             return;
         }
     };
-    if !ui::ask_yes_no(
+    let unsaved = if is_changed(hwnd) {
+        "この画面でまだ保存していない変更は、捨てられます。\n\n"
+    } else {
+        ""
+    };
+    if !ui::ask_danger(
         hwnd,
         &format!(
             "今の設定を、読み込んだものに置き換えます。\n\n\
              キー割り当て: 今 {} 件 → {} 件\n\
              定型文: 今 {} 件 → {} 件\n\n\
-             よろしいですか？",
+             {unsaved}よろしいですか？",
             current.hotkeys.len(),
             imported.settings.hotkeys.len(),
             current.snippets.len(),
@@ -1482,19 +1626,19 @@ unsafe fn on_import(hwnd: HWND) {
     let _ = DestroyWindow(hwnd);
 }
 
-/// 「プレビュー」: 入力中の表示時間・フェードアウト・大きさで、入力モードを試しに表示する。
+/// 「大きな表示を試す」: 入力中の表示時間・フェードアウト・大きさで、入力モードを試しに表示する。
 unsafe fn on_preview(hwnd: HWND) {
     let params = match read_ime_params(hwnd) {
         Ok(params) => params,
         Err((id, message)) => {
-            report_invalid(hwnd, id, &message);
+            report_invalid_on_page(hwnd, id, &message);
             return;
         }
     };
     if !ime_indicator::preview(params) {
         show_message(
             hwnd,
-            "入力モード表示が動いていないため、プレビューできません。アプリを起動し直してください。",
+            "入力モード表示が動いていないため、試せません。アプリを起動し直してください。",
             MB_ICONINFORMATION,
         );
     }
@@ -1559,7 +1703,7 @@ unsafe fn on_open_log(hwnd: HWND) {
     if result.0 as isize <= 32 {
         show_message(
             hwnd,
-            &format!("記録を開けませんでした。\n\n{}", path.display()),
+            &format!("ログを開けませんでした。\n\n{}", path.display()),
             MB_ICONERROR,
         );
     }
@@ -1597,3 +1741,12 @@ unsafe fn on_open_folder(hwnd: HWND) {
     }
 }
 
+
+/// 「使い方を開く」: トレイメニューの「使い方を開く」と同じように、README をブラウザーで開く。
+fn on_help() {
+    CONTEXT.with(|c| {
+        if let Some(context) = c.borrow().as_ref() {
+            let _ = context.tx.send(TrayMessage::OpenHelp);
+        }
+    });
+}

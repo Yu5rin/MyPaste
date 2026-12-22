@@ -815,6 +815,14 @@ impl KeyGate {
         }
     }
 
+    /// 一覧の上に出した画面を閉じたキーが、まだ押されている。離すまで握りつぶす
+    /// （オートリピートが一覧に届かないように）。
+    pub fn swallow_until_release(&mut self, vk: u32, now: u32) {
+        self.held.retain(|k| k.vk != vk);
+        // 番号 0 はどの一覧でもないので、一覧には渡らない。
+        self.hold(vk, 0, now);
+    }
+
     /// 一覧を出した。取っておいたキー（この一覧に渡すもの）を返す。
     pub fn shown(&mut self) -> Vec<u32> {
         self.generation = self.generation.wrapping_add(1);
@@ -905,6 +913,62 @@ pub fn filtered_page_label(page: usize, len: usize, size: usize) -> String {
     format!("{}〜{} / 該当 {len}", range.start + 1, range.end)
 }
 
+/// 高さ `height` に、高さ `row_h` の行がいくつ入るか（少なくとも 1）。
+pub fn rows_that_fit(height: i32, row_h: i32) -> usize {
+    (height / row_h.max(1)).max(1) as usize
+}
+
+/// 一覧に 1 件も出ないときの案内。`searching` は言葉で絞り込んでいるか、`kind_only` は
+/// 種類（文字だけ・画像だけ）で絞り込んでいるか。
+pub fn empty_message(snippets: bool, searching: bool, kind_only: bool) -> &'static str {
+    match (snippets, searching, kind_only) {
+        (_, true, _) => "検索に合うものがありません。\nEsc で検索をやめられます。",
+        (false, false, true) => "この種類の履歴はありません。\nF で種類を切り替えられます。",
+        (false, false, false) => {
+            "履歴はまだありません。\n文字や画像をコピーすると、ここに並びます。"
+        }
+        (true, false, _) => {
+            "定型文はまだありません。\n右クリックして「定型文の編集」を選ぶと登録できます。"
+        }
+    }
+}
+
+/// 一覧で使えるキーの説明。`band` は画面の下の帯（左右で選び、上下でタブを切り替える）か。
+pub fn key_help(band: bool) -> String {
+    let (choose, tabs) = if band {
+        ("← →", "↑ ↓")
+    } else {
+        ("↑ ↓", "← →")
+    };
+    [
+        "【選ぶ・貼り付ける】",
+        &format!("{choose}\t選ぶ"),
+        "Enter\t貼り付ける（印があれば、印を付けたものをまとめて）",
+        "Ctrl+Enter\t貼り付けて、一覧は閉じない",
+        "Space\t印を付ける・外す",
+        "PageUp / PageDown\t前後のページ（ホイールでも）",
+        "Home / End\tページの最初・最後（Ctrl を押すと全体）",
+        "",
+        "【探す】",
+        &format!("Tab、{tabs}\t履歴と定型文を切り替える"),
+        "Ctrl+F、/\t検索",
+        "F\t種類を切り替える（すべて・文字だけ・画像だけ）",
+        "",
+        "【履歴を整理する】",
+        "P\tピン留めする・外す",
+        "Delete\tこの履歴を削除",
+        "Ctrl+Z\t削除を元に戻す（一覧を閉じるまで）",
+        "",
+        "【画面】",
+        "K\t貼り付けても出したままにする",
+        "Shift+ホイール\t画面の濃さを変える",
+        "Shift+F10\tメニューを出す（右クリックでも）",
+        "F1\tこの説明",
+        "Esc\t閉じる",
+    ]
+    .join("\n")
+}
+
 /// 検索のために、大文字と小文字の違いをなくす。
 pub fn fold_case(text: &str) -> String {
     text.to_lowercase()
@@ -967,12 +1031,20 @@ impl Marks {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.items.clear();
+    /// 消した 1 件を元の位置に戻した（後ろのものの位置を 1 つ後ろへずらす。消す前に印が
+    /// 付いていれば、その順番 `order` に付け直す）。
+    pub fn restored(&mut self, list: usize, index: usize, order: Option<usize>) {
+        for m in self.items.iter_mut().filter(|m| m.0 == list && m.1 >= index) {
+            m.1 += 1;
+        }
+        if let Some(order) = order {
+            let at = order.saturating_sub(1).min(self.items.len());
+            self.items.insert(at, (list, index));
+        }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+    pub fn clear(&mut self) {
+        self.items.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -1027,7 +1099,55 @@ mod tests {
         assert_eq!(marks.iter().collect::<Vec<_>>(), vec![(0, 1)]);
         assert_eq!(marks.len(), 1);
         marks.clear();
-        assert!(marks.is_empty());
+        assert_eq!(marks.len(), 0);
+    }
+
+    #[test]
+    fn marks_come_back_when_removal_is_undone() {
+        let mut marks = Marks::default();
+        for index in [4, 2, 6] {
+            marks.toggle(0, index);
+        }
+        marks.toggle(1, 3);
+        let before = marks.clone();
+        // 印の付いたもの・付いていないもの、どちらを消して戻しても元どおり。
+        for index in [2, 3, 0, 6] {
+            let order = marks.order(0, index);
+            marks.removed(0, index);
+            marks.restored(0, index, order);
+            assert_eq!(marks, before);
+        }
+        // 間にほかの印を外していても、収まる位置に戻す。
+        let order = marks.order(0, 6);
+        marks.removed(0, 6);
+        marks.clear();
+        marks.restored(0, 6, order);
+        assert_eq!(marks.iter().collect::<Vec<_>>(), vec![(0, 6)]);
+    }
+
+    #[test]
+    fn fits_rows_to_height() {
+        assert_eq!(rows_that_fit(440, 22), 20);
+        assert_eq!(rows_that_fit(439, 22), 19);
+        assert_eq!(rows_that_fit(5, 22), 1);
+        assert_eq!(rows_that_fit(-5, 0), 1);
+    }
+
+    #[test]
+    fn empty_list_explains_why() {
+        assert!(empty_message(false, false, false).contains("コピーすると"));
+        assert!(empty_message(true, false, false).contains("定型文の編集"));
+        // 種類の絞り込みは履歴だけのものなので、定型文では案内しない。
+        assert_eq!(empty_message(true, false, true), empty_message(true, false, false));
+        assert!(empty_message(false, false, true).contains("種類"));
+        assert!(empty_message(false, true, true).contains("検索"));
+    }
+
+    #[test]
+    fn key_help_follows_layout() {
+        assert!(key_help(false).contains("↑ ↓\t選ぶ"));
+        assert!(key_help(true).contains("← →\t選ぶ"));
+        assert!(key_help(true).contains("Tab、↑ ↓\t"));
     }
 
     #[test]

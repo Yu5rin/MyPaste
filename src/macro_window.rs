@@ -5,7 +5,8 @@
 //! 選んだ手順に反映する（書き方に誤りがあるときは元のままにして、赤い文字で知らせる）。
 //!
 //! 「テスト実行」で今の手順を試し、「記録...」で、キーやクリックの操作を覚えて手順にできる
-//! （記録の間はこの画面とキー割り当て画面を隠し、Pause キーで終える）。
+//! （記録の間はこの画面とキー割り当て画面を隠し、残り時間を画面の隅に出す。Pause キーで終える）。
+//! 手順を変える操作は「元に戻す」（Ctrl+Z）で取り消せる。
 //!
 //! 呼び出し元の画面のスレッドで動き、閉じるまで戻らない（その間、呼び出し元の画面は
 //! 操作できない）。手順の解釈と検証、一覧の作り方は [`crate::macros`] にある。
@@ -19,27 +20,36 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetSysColorBrush, SetBkMode, SetTextColor, COLOR_BTNFACE, HDC, HFONT,
     TRANSPARENT,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, VK_CONTROL, VK_DELETE, VK_DOWN, VK_RETURN, VK_UP,
+    EnableWindow, GetKeyState, VK_CONTROL, VK_DELETE, VK_DOWN, VK_RETURN, VK_UP, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetDlgItem, GetMessageW, GetWindowRect, IsDialogMessageW, IsWindow, KillTimer,
-    MessageBoxW, PostMessageW, PostQuitMessage, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenuEx,
-    TranslateMessage, IDCANCEL, IDOK, MB_ICONINFORMATION, MB_ICONWARNING, MB_OKCANCEL,
-    MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_QUIT, WM_TIMER,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetMessageW, 
+    GetWindowRect, IsChild, IsDialogMessageW, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
+    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, DLGC_DEFPUSHBUTTON,
+    DLGC_UNDEFPUSHBUTTON, DLGC_WANTALLKEYS, HMENU, HWND_TOPMOST, IDCANCEL, IDOK,
+    LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_GETDLGCODE, WM_KEYDOWN, WM_QUIT, WM_SETFONT, WM_TIMER, WS_BORDER,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::macros::{self, MacroStepSetting, MouseButton, MoveMode, RecordOptions, Step, MAX_STEPS};
+use crate::config::Settings;
+use crate::macros::{
+    self, History, MacroStepSetting, MouseButton, MoveMode, RecordOptions, Step, TestState,
+    TestWatch, MAX_STEPS,
+};
 use crate::remap_logic::{Hotkey, KEYS, MODIFIER_KEYS};
 use crate::ui::{self, get_text, is_checked, item, set_checked, set_text, show_message, Item, Kind};
-use crate::{actions, keyboard};
+use crate::{actions, keyboard, macro_exec, snippets};
 
 // --- コントロールの ID ---
-/// 「OK」（Enter と同じ）。
+/// 「OK」（Enter は、このボタンにフォーカスがあるときだけ効く）。
 const ID_OK: i32 = IDOK.0;
 /// 「キャンセル」（Esc と同じ）。
 const ID_CANCEL: i32 = IDCANCEL.0;
@@ -57,6 +67,8 @@ const ID_SUMMARY: i32 = 811;
 const ID_RUN_HINT: i32 = 812;
 const ID_ERROR: i32 = 813;
 const ID_KIND_TEXT: i32 = 814;
+const ID_UNDO: i32 = 815;
+const ID_CHANGE_KIND: i32 = 816;
 // キー
 const ID_KEY_CTRL: i32 = 820;
 const ID_KEY_SHIFT: i32 = 821;
@@ -119,6 +131,8 @@ const ID_PLAIN_NOTE: i32 = 895;
 
 /// 「追加」のメニューの項目（[`macros::STEP_KINDS`] の順に、この値から）。
 const MENU_ADD_BASE: usize = 1000;
+/// 「追加」のメニューの「先頭に追加」の項目（並びは同じ）。
+const MENU_TOP_BASE: usize = 1100;
 
 /// 記録が終わったことを、キーボードフックから知らせてもらうメッセージ。
 const WM_APP_RECORDED: u32 = WM_APP + 62;
@@ -128,9 +142,15 @@ const TIMER_RECORD_START: usize = 1;
 const TIMER_RECORD_GUARD: usize = 2;
 /// 「いまの位置を入れる」の秒読み。
 const TIMER_COUNTDOWN: usize = 3;
+/// テスト実行が終わったかを見る。
+const TIMER_TEST: usize = 4;
+/// 記録の残り時間の表示を書き直す。
+const TIMER_RECORD_NOTICE: usize = 5;
 const RECORD_START_DELAY_MS: u32 = 800;
 /// 記録はフックの側で 120 秒で終わる。知らせが来なければ、少し余裕を見て画面を戻す。
 const RECORD_GUARD_MS: u32 = 125_000;
+/// 記録の長さの上限（`keyboard` の側の上限と同じ。残り時間の表示に使う）。
+const RECORD_LIMIT_MS: u32 = 120_000;
 /// 「いまの位置を入れる」で、位置を読むまでの秒数。
 const COUNTDOWN_SECONDS: u32 = 3;
 
@@ -138,6 +158,13 @@ const COUNTDOWN_SECONDS: u32 = 3;
 const EN_CHANGE: u32 = 0x0300;
 /// `LBN_DBLCLK`（一覧の行をダブルクリックした通知コード）。
 const LBN_DBLCLK: u32 = 2;
+
+/// `EM_CANUNDO`（入力欄に、元に戻せる書き換えがあるか）。
+const EM_CANUNDO: u32 = 0x00C6;
+/// `SS_CENTER`（文字を左右の中央にそろえる）。
+const SS_CENTER: u32 = 0x0001;
+/// `SS_CENTERIMAGE`（1 行の文字を上下の中央にそろえる）。
+const SS_CENTERIMAGE: u32 = 0x0200;
 
 /// 画面の中身の大きさ（96 DPI 基準）。
 const CLIENT_W: i32 = 760;
@@ -149,15 +176,18 @@ const CLICK_COUNTS: [&str; 3] = ["1 回", "2 回（ダブルクリック）", "3
 /// 画面の構成。並び順がそのまま Tab キーで移る順になる。
 const ITEMS: &[Item] = &[
     item(900, Kind::Label, "手順（上から順に実行します）", 12, 8, 356, 22),
-    item(ID_LIST, Kind::ListBox, "", 12, 30, 356, 368),
+    item(ID_LIST, Kind::ListBox, "", 12, 30, 356, 346),
+    item(902, Kind::Label, "Delete 削除　Ctrl+↑↓ 移動　Enter 内容へ　Ctrl+Z 戻す", 12, 379, 356, 22),
     item(ID_ADD, Kind::Button, "追加(&A)...", 12, 406, 68, 28),
     item(ID_DUPLICATE, Kind::Button, "複製(&C)", 84, 406, 68, 28),
     item(ID_DELETE, Kind::Button, "削除(&D)", 156, 406, 68, 28),
     item(ID_UP, Kind::Button, "上へ(&U)", 228, 406, 68, 28),
     item(ID_DOWN, Kind::Button, "下へ(&W)", 300, 406, 68, 28),
+    item(ID_UNDO, Kind::Button, "元に戻す(&Z)", 380, 406, 110, 28),
     // 選んだ手順の内容
     item(901, Kind::Group, "手順の内容", 380, 8, 368, 392),
-    item(ID_KIND_TEXT, Kind::Label, "", 392, 30, 344, 24),
+    item(ID_KIND_TEXT, Kind::Label, "", 392, 30, 208, 24),
+    item(ID_CHANGE_KIND, Kind::Button, "種類を変える(&K)...", 604, 28, 132, 28),
     // キー
     item(ID_KEY_CTRL, Kind::Check, "Ctrl", 392, 62, 52, 22),
     item(ID_KEY_SHIFT, Kind::Check, "Shift", 446, 62, 58, 22),
@@ -209,8 +239,8 @@ const ITEMS: &[Item] = &[
     item(ID_RUN_ARGS, Kind::Edit, "", 392, 142, 344, 24),
     // 定型文を貼り付け
     item(ID_SNIPPET_LABEL, Kind::Label, "定型文の名前", 392, 62, 344, 22),
-    item(ID_SNIPPET, Kind::Edit, "", 392, 86, 344, 24),
-    item(ID_SNIPPET_NOTE, Kind::Note, "定型文の画面の一覧に出ている名前を書きます。", 392, 118, 344, 40),
+    item(ID_SNIPPET, Kind::Combo, "", 392, 86, 344, 300),
+    item(ID_SNIPPET_NOTE, Kind::Note, "", 392, 118, 344, 40),
     // くり返し（ここから）
     item(ID_LOOP_LABEL, Kind::Label, "くり返す回数", 392, 62, 100, 24),
     item(ID_LOOP, Kind::NumberEdit, "", 496, 62, 80, 24),
@@ -219,16 +249,15 @@ const ITEMS: &[Item] = &[
     item(ID_PLAIN_NOTE, Kind::Note, "", 392, 62, 344, 80),
     // 書き方の誤り（赤い文字）
     item(ID_ERROR, Kind::Note, "", 392, 344, 344, 48),
-    // 記録
-    item(ID_REC_WAIT, Kind::Check, "待ち時間も記録する", 392, 408, 170, 22),
-    item(ID_REC_POS, Kind::Check, "クリックの位置も記録する", 566, 408, 180, 22),
     // 操作ボタン
-    item(ID_SUMMARY, Kind::Label, "", 12, 438, 736, 22),
-    item(ID_TEST, Kind::Button, "テスト実行(&T)", 12, 466, 110, 28),
-    item(ID_RECORD, Kind::Button, "記録(&R)...", 128, 466, 96, 28),
-    item(ID_RUN_HINT, Kind::Note, "", 232, 462, 336, 36),
-    item(ID_OK, Kind::DefaultButton, "OK", 578, 466, 82, 28),
-    item(ID_CANCEL, Kind::Button, "キャンセル", 666, 466, 82, 28),
+    item(ID_SUMMARY, Kind::Label, "", 12, 438, 360, 22),
+    item(ID_RUN_HINT, Kind::Note, "", 380, 435, 368, 32),
+    item(ID_TEST, Kind::Button, "テスト実行(&T)", 12, 468, 110, 28),
+    item(ID_RECORD, Kind::Button, "記録(&R)...", 128, 468, 92, 28),
+    item(ID_REC_WAIT, Kind::Check, "待ち時間も記録する", 228, 471, 142, 22),
+    item(ID_REC_POS, Kind::Check, "クリックの位置も記録する", 374, 471, 180, 22),
+    item(ID_OK, Kind::Button, "OK", 578, 468, 82, 28),
+    item(ID_CANCEL, Kind::Button, "キャンセル", 666, 468, 82, 28),
 ];
 
 /// 手順の種類ごとに出すコントロール。
@@ -346,6 +375,17 @@ struct Context {
     countdown: Option<(u32, usize)>,
     /// 記録している最中か（始める前の待ちを含む）。
     recording: bool,
+    /// 記録の間に画面の隅へ出す表示と、記録を始めた時刻（始める前は `None`）。
+    notice: HWND,
+    record_started: Option<u32>,
+    /// 「元に戻す」の控え。
+    history: History,
+    /// 右側の欄に誤りがあって反映していないとき、その欄。
+    invalid: Option<i32>,
+    /// テスト実行の見張り。
+    test: Option<TestWatch>,
+    /// 定型文の欄の選択肢の、手順に入れる名前。
+    snippet_values: Vec<String>,
 }
 
 thread_local! {
@@ -393,7 +433,7 @@ pub unsafe fn edit(owner: HWND, steps: Vec<MacroStepSetting>) -> Option<Vec<Macr
         "マクロの手順の編集",
         owner,
     )?;
-    let dpi = GetDpiForWindow(hwnd);
+    let dpi = ui::fit_dpi(GetDpiForWindow(hwnd), CLIENT_W, CLIENT_H);
     let font = ui::create_ui_font(dpi);
     CONTEXT.with(|c| {
         *c.borrow_mut() = Some(Context {
@@ -405,6 +445,12 @@ pub unsafe fn edit(owner: HWND, steps: Vec<MacroStepSetting>) -> Option<Vec<Macr
             loading: false,
             countdown: None,
             recording: false,
+            notice: HWND::default(),
+            record_started: None,
+            history: History::default(),
+            invalid: None,
+            test: None,
+            snippet_values: Vec::new(),
         })
     });
     ui::create_controls(hwnd, ITEMS, font);
@@ -417,6 +463,8 @@ pub unsafe fn edit(owner: HWND, steps: Vec<MacroStepSetting>) -> Option<Vec<Macr
     ui::add_combo_items(hwnd, ID_CLICK_COUNT, CLICK_COUNTS.iter().copied());
     ui::add_combo_items(hwnd, ID_MOVE_MODE, MoveMode::ALL.iter().map(|m| m.label()));
     set_checked(hwnd, ID_REC_WAIT, true);
+    // 位置を記録しないと、実行したときのマウスの位置でクリックしてしまい、記録した操作と変わる。
+    set_checked(hwnd, ID_REC_POS, true);
     let first = with(|ctx| (!ctx.steps.is_empty()).then_some(0)).flatten();
     refresh_list(hwnd, first);
     ui::place_window(hwnd, dpi, CLIENT_W, CLIENT_H);
@@ -442,6 +490,9 @@ pub unsafe fn edit(owner: HWND, steps: Vec<MacroStepSetting>) -> Option<Vec<Macr
         if msg.message == WM_KEYDOWN && msg.hwnd == list && on_list_key(hwnd, msg.wParam.0 as u16) {
             continue;
         }
+        if on_undo_key(hwnd, &msg) || handle_enter(hwnd, &msg) {
+            continue;
+        }
         if IsDialogMessageW(hwnd, &msg).as_bool() {
             continue;
         }
@@ -457,10 +508,85 @@ pub unsafe fn edit(owner: HWND, steps: Vec<MacroStepSetting>) -> Option<Vec<Macr
     context.result
 }
 
+/// Enter キーの扱い（キー割り当て画面と共通）。ボタンにフォーカスがあれば、そのボタンを押す。
+/// 改行を入れる欄や、開いているコンボボックスにはそのまま渡す。それ以外では何もしない（入力の
+/// 途中の Enter で、画面を閉じてしまわないように）。扱ったら `true`。
+pub unsafe fn handle_enter(hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN
+        || msg.wParam.0 != usize::from(VK_RETURN.0)
+        || !IsChild(hwnd, msg.hwnd).as_bool()
+    {
+        return false;
+    }
+    let code = SendMessageW(
+        msg.hwnd,
+        WM_GETDLGCODE,
+        msg.wParam,
+        LPARAM(msg as *const MSG as isize),
+    )
+    .0 as u32;
+    if code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON) != 0 {
+        // 押したままで繰り返し届いた分では押さない（前の確認を閉じた Enter が続いても進まない）。
+        if msg.lParam.0 & (1 << 30) == 0 {
+            let id = GetDlgCtrlID(msg.hwnd) as usize;
+            SendMessageW(hwnd, WM_COMMAND, WPARAM(id), LPARAM(msg.hwnd.0 as isize));
+        }
+        return true;
+    }
+    code & DLGC_WANTALLKEYS == 0
+}
+
+/// `Ctrl+Z`: 入力欄に戻せる書き換えがあればその欄に任せ、無ければ手順を元に戻す。扱ったら `true`。
+unsafe fn on_undo_key(hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN
+        || msg.wParam.0 != usize::from(VK_Z.0)
+        || GetKeyState(i32::from(VK_CONTROL.0)) >= 0
+        || !IsChild(hwnd, msg.hwnd).as_bool()
+        || SendMessageW(msg.hwnd, EM_CANUNDO, WPARAM(0), LPARAM(0)).0 != 0
+    {
+        return false;
+    }
+    on_undo(hwnd);
+    true
+}
+
+/// 「元に戻す」: 1 つ前の手順に戻す。
+unsafe fn on_undo(hwnd: HWND) {
+    let Some(select) = with(|ctx| {
+        let (steps, select) = ctx.history.undo()?;
+        ctx.steps = steps;
+        Some(select)
+    })
+    .flatten() else {
+        return;
+    };
+    refresh_list(hwnd, select);
+    // 押せなくなったボタンにフォーカスが残らないように。
+    ui::focus(hwnd, ID_LIST);
+}
+
+/// 手順を変える操作をする。`f` が `Some` を返したら（変えたら）、変える前の手順を控えておく。
+unsafe fn change_steps<R>(
+    hwnd: HWND,
+    f: impl FnOnce(&mut Vec<MacroStepSetting>) -> Option<R>,
+) -> Option<R> {
+    let select = ui::list_index(hwnd, ID_LIST);
+    with(|ctx| {
+        let before = ctx.steps.clone();
+        let result = f(&mut ctx.steps);
+        if result.is_some() {
+            ctx.history.record(before, select);
+        }
+        result
+    })
+    .flatten()
+}
+
 /// 一覧を作り直し、`select` の手順を選んで右側に出す。
 unsafe fn refresh_list(hwnd: HWND, select: Option<usize>) {
     let rows = with(|ctx| macros::step_rows(&ctx.steps)).unwrap_or_default();
     ui::set_list_items(hwnd, ID_LIST, &rows, select);
+    ui::fit_list_width(hwnd, ID_LIST, &rows);
     show_selected(hwnd);
 }
 
@@ -468,7 +594,11 @@ unsafe fn refresh_list(hwnd: HWND, select: Option<usize>) {
 unsafe fn show_selected(hwnd: HWND) {
     let index = ui::list_index(hwnd, ID_LIST);
     let step = index.and_then(|i| with(|ctx| ctx.steps.get(i).cloned()).flatten());
-    with(|ctx| ctx.loading = true);
+    with(|ctx| {
+        ctx.loading = true;
+        ctx.invalid = None;
+        ctx.history.end_edit();
+    });
     for kind in ALL_PANEL_KINDS {
         for id in panel_ids(kind) {
             ui::set_visible(hwnd, *id, false);
@@ -488,23 +618,33 @@ unsafe fn show_selected(hwnd: HWND) {
             }
             fill_panel(hwnd, &kind, step);
         }
-        None => set_text(
-            hwnd,
-            ID_KIND_TEXT,
-            "左の一覧で手順を選ぶと、ここで内容を変えられます。",
-        ),
+        None => {
+            set_text(hwnd, ID_KIND_TEXT, "");
+            set_text(
+                hwnd,
+                ID_PLAIN_NOTE,
+                "左の一覧で手順を選ぶと、ここで内容を変えられます。手順は「追加」か「記録」で入れます。",
+            );
+            ui::set_visible(hwnd, ID_PLAIN_NOTE, true);
+        }
     }
     with(|ctx| ctx.loading = false);
     let selected = step.is_some();
     for id in [ID_DUPLICATE, ID_DELETE, ID_UP, ID_DOWN] {
         ui::set_enabled(hwnd, id, selected);
     }
+    // くり返しの印は、組が崩れるので種類を変えられない。
+    let changeable = step.is_some_and(|s| !macros::is_loop_kind(&macros::step_kind(&s)));
+    ui::set_visible(hwnd, ID_CHANGE_KIND, selected);
+    ui::set_enabled(hwnd, ID_CHANGE_KIND, changeable);
     update_summary(hwnd);
 }
 
+/// 下のまとめと、「元に戻す」を押せるかを書き直す。
 unsafe fn update_summary(hwnd: HWND) {
     let summary = with(|ctx| macros::editor_summary(&ctx.steps)).unwrap_or_default();
     set_text(hwnd, ID_SUMMARY, &summary);
+    ui::set_enabled(hwnd, ID_UNDO, with(|ctx| ctx.history.can_undo()).unwrap_or(false));
 }
 
 /// 手順の内容を右側の欄に入れる。
@@ -549,17 +689,42 @@ unsafe fn fill_panel(hwnd: HWND, kind: &str, step: &MacroStepSetting) {
             set_text(hwnd, ID_RUN, &step.value);
             set_text(hwnd, ID_RUN_ARGS, &step.args);
         }
-        "snippet" => set_text(hwnd, ID_SNIPPET, &step.value),
+        "snippet" => fill_snippets(hwnd, &step.value),
         "loop_start" => set_text(hwnd, ID_LOOP, &step.count.to_string()),
         other => set_text(hwnd, ID_PLAIN_NOTE, plain_note(other)),
     }
 }
 
-/// 右側の欄を読んで、手順にする（`base` の種類のまま）。読めなければ理由を返す。
-unsafe fn read_panel(hwnd: HWND, kind: &str, base: &MacroStepSetting) -> Result<MacroStepSetting, String> {
+/// 定型文の欄に、いまある定型文の名前を並べ、`current` を選ぶ（この画面を開いている間に足した
+/// 定型文も選べるように、出すたびに読み直す）。
+unsafe fn fill_snippets(hwnd: HWND, current: &str) {
+    let list = Settings::load().snippets;
+    let names: Vec<String> = list.iter().map(snippets::display_name).collect();
+    let found = snippets::find_by_name(&list, current).map(snippets::display_name);
+    let (choices, index) = macros::snippet_choices(&names, current, found.as_deref());
+    ui::add_combo_items(hwnd, ID_SNIPPET, choices.iter().map(|(label, _)| label.as_str()));
+    // 選ぶものが無ければ、選んでいない状態のままにする。
+    if let Some(index) = index {
+        ui::set_combo_index(hwnd, ID_SNIPPET, index);
+    }
+    with(|ctx| ctx.snippet_values = choices.into_iter().map(|(_, value)| value).collect());
+    let note = if names.is_empty() {
+        "定型文がまだありません。先に定型文の画面で作ってください。"
+    } else {
+        "定型文の画面で作った定型文から選びます。"
+    };
+    set_text(hwnd, ID_SNIPPET_NOTE, note);
+}
+
+/// 右側の欄を読んで、手順にする（`base` の種類のまま）。読めなければ、直す欄と理由を返す。
+unsafe fn read_panel(
+    hwnd: HWND,
+    kind: &str,
+    base: &MacroStepSetting,
+) -> Result<MacroStepSetting, (i32, String)> {
     let hold = |id: i32| {
         macros::parse_ms(&get_text(hwnd, id), macros::MAX_HOLD_MS).ok_or_else(|| {
-            format!("押している時間は 0〜{} のミリ秒で書いてください", macros::MAX_HOLD_MS)
+            (id, format!("押している時間は 0〜{} のミリ秒で書いてください", macros::MAX_HOLD_MS))
         })
     };
     let step = match kind {
@@ -605,7 +770,7 @@ unsafe fn read_panel(hwnd: HWND, kind: &str, base: &MacroStepSetting) -> Result<
                 [ui::combo_index(hwnd, ID_MOVE_MODE).unwrap_or(0).min(MoveMode::ALL.len() - 1)];
             let coord = |id: i32, name: &str| {
                 macros::parse_int(&get_text(hwnd, id))
-                    .ok_or_else(|| format!("{name} は整数で書いてください（例: 100、-20）"))
+                    .ok_or_else(|| (id, format!("{name} は整数で書いてください（例: 100、-20）")))
             };
             MacroStepSetting {
                 mode: mode.name().to_string(),
@@ -616,12 +781,12 @@ unsafe fn read_panel(hwnd: HWND, kind: &str, base: &MacroStepSetting) -> Result<
         }
         "wheel" => MacroStepSetting {
             amount: macros::parse_int(&get_text(hwnd, ID_WHEEL))
-                .ok_or("回す量は整数で書いてください（上へは正の数、下へは負の数）")?,
+                .ok_or_else(|| (ID_WHEEL, "回す量は整数で書いてください（上へは正の数、下へは負の数）".to_string()))?,
             ..base.clone()
         },
         "wait" => MacroStepSetting {
             ms: macros::parse_seconds(&get_text(hwnd, ID_WAIT))
-                .ok_or("待つ時間は秒で書いてください（例: 1、0.5）")?,
+                .ok_or_else(|| (ID_WAIT, "待つ時間は秒で書いてください（例: 1、0.5）".to_string()))?,
             ..base.clone()
         },
         "run" => MacroStepSetting {
@@ -630,17 +795,21 @@ unsafe fn read_panel(hwnd: HWND, kind: &str, base: &MacroStepSetting) -> Result<
             ..base.clone()
         },
         "snippet" => MacroStepSetting {
-            value: get_text(hwnd, ID_SNIPPET),
+            value: ui::combo_index(hwnd, ID_SNIPPET)
+                .and_then(|i| with(|ctx| ctx.snippet_values.get(i).cloned()).flatten())
+                .unwrap_or_default(),
             ..base.clone()
         },
         "loop_start" => MacroStepSetting {
             count: macros::parse_ms(&get_text(hwnd, ID_LOOP), macros::MAX_LOOP_COUNT)
-                .ok_or_else(|| format!("くり返す回数は 1〜{} で書いてください", macros::MAX_LOOP_COUNT))?,
+                .ok_or_else(|| {
+                    (ID_LOOP, format!("くり返す回数は 1〜{} で書いてください", macros::MAX_LOOP_COUNT))
+                })?,
             ..base.clone()
         },
         _ => base.clone(),
     };
-    Step::from_setting(&step)?;
+    Step::from_setting(&step).map_err(|e| (first_input(kind).unwrap_or(ID_LIST), e))?;
     Ok(step)
 }
 
@@ -658,24 +827,30 @@ unsafe fn on_panel_changed(hwnd: HWND) {
     match read_panel(hwnd, &macros::step_kind(&base), &base) {
         Ok(step) => {
             set_text(hwnd, ID_ERROR, "");
+            with(|ctx| ctx.invalid = None);
             if step == base {
                 return;
             }
-            let row = with(|ctx| {
+            let rows = with(|ctx| {
+                ctx.history.before_edit(&ctx.steps, index);
                 ctx.steps[index] = step;
-                let depth = macros::step_depths(&ctx.steps)[index];
-                macros::step_row(index + 1, depth, &ctx.steps[index])
-            });
-            if let Some(row) = row {
-                ui::set_list_item(hwnd, ID_LIST, index, &row);
+                macros::step_rows(&ctx.steps)
+            })
+            .unwrap_or_default();
+            if let Some(row) = rows.get(index) {
+                ui::set_list_item(hwnd, ID_LIST, index, row);
             }
+            ui::fit_list_width(hwnd, ID_LIST, &rows);
             update_summary(hwnd);
         }
-        Err(e) => set_text(
-            hwnd,
-            ID_ERROR,
-            &format!("{}。直すまでは、前の内容のままです。", e.trim_end_matches('。')),
-        ),
+        Err((id, e)) => {
+            with(|ctx| ctx.invalid = Some(id));
+            set_text(
+                hwnd,
+                ID_ERROR,
+                &format!("{}。直すまでは、前の内容のままです。", e.trim_end_matches('。')),
+            );
+        }
     }
 }
 
@@ -701,24 +876,33 @@ unsafe fn on_list_key(hwnd: HWND, vk: u16) -> bool {
     true
 }
 
-/// 「追加」: 手順の種類のメニューを出し、選んだ種類の手順を、選んでいる手順の下に入れる。
-unsafe fn on_add(hwnd: HWND) {
-    if with(|ctx| ctx.steps.len()).unwrap_or(0) >= MAX_STEPS {
-        show_message(hwnd, &format!("手順は {MAX_STEPS} 個までです。"), MB_ICONWARNING);
-        return;
-    }
-    let Ok(menu) = CreatePopupMenu() else {
-        return;
-    };
-    for (i, (kind, label)) in macros::STEP_KINDS.iter().enumerate() {
-        // 欄の無い手順と、くり返しの前に区切りを入れる。
-        if matches!(*kind, "paste_plain" | "loop_start") {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+/// 手順の種類のメニューを `button` の下に出し、選んだ種類と「先頭に追加」かを返す。
+/// 種類を変えるとき（`adding` が偽）は、くり返しの印と「先頭に追加」は出さない。
+unsafe fn choose_kind(hwnd: HWND, button: i32, adding: bool) -> Option<(&'static str, bool)> {
+    let menu = CreatePopupMenu().ok()?;
+    let fill = |menu: HMENU, base: usize| {
+        for (i, (kind, label)) in macros::STEP_KINDS.iter().enumerate() {
+            if !adding && macros::is_loop_kind(kind) {
+                continue;
+            }
+            // 欄の無い手順と、くり返しの前に区切りを入れる。
+            if matches!(*kind, "paste_plain" | "loop_start") {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            let _ = AppendMenuW(menu, MF_STRING, base + i, &HSTRING::from(*label));
         }
-        let _ = AppendMenuW(menu, MF_STRING, MENU_ADD_BASE + i, &HSTRING::from(*label));
+    };
+    fill(menu, MENU_ADD_BASE);
+    if adding {
+        if let Ok(top) = CreatePopupMenu() {
+            fill(top, MENU_TOP_BASE);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            // 親のメニューを消すと、一緒に消える。
+            let _ = AppendMenuW(menu, MF_POPUP, top.0 as usize, w!("先頭に追加"));
+        }
     }
     let mut rect = RECT::default();
-    if let Ok(button) = GetDlgItem(hwnd, ID_ADD) {
+    if let Ok(button) = GetDlgItem(hwnd, button) {
         let _ = GetWindowRect(button, &mut rect);
     }
     let chosen = TrackPopupMenuEx(
@@ -731,20 +915,45 @@ unsafe fn on_add(hwnd: HWND) {
     )
     .0 as usize;
     let _ = DestroyMenu(menu);
-    let Some((kind, _)) = chosen
-        .checked_sub(MENU_ADD_BASE)
-        .and_then(|i| macros::STEP_KINDS.get(i))
-    else {
+    let top = chosen >= MENU_TOP_BASE;
+    let index = chosen.checked_sub(if top { MENU_TOP_BASE } else { MENU_ADD_BASE })?;
+    macros::STEP_KINDS.get(index).map(|(kind, _)| (*kind, top))
+}
+
+/// 「追加」: 選んだ種類の手順を、選んでいる手順の下（「先頭に追加」なら一覧の先頭）に入れる。
+unsafe fn on_add(hwnd: HWND) {
+    if with(|ctx| ctx.steps.len()).unwrap_or(0) >= MAX_STEPS {
+        show_message(hwnd, &format!("手順は {MAX_STEPS} 個までです。"), MB_ICONWARNING);
+        return;
+    }
+    let Some((kind, top)) = choose_kind(hwnd, ID_ADD, true) else {
         return;
     };
-    let at = ui::list_index(hwnd, ID_LIST).map_or(usize::MAX, |i| i + 1);
-    let added = with(|ctx| {
-        let at = at.min(ctx.steps.len());
-        (macros::insert_steps(&mut ctx.steps, at, vec![macros::default_step(kind)]) > 0).then_some(at)
-    })
-    .flatten();
+    let at = if top {
+        0
+    } else {
+        ui::list_index(hwnd, ID_LIST).map_or(usize::MAX, |i| i + 1)
+    };
+    let added = change_steps(hwnd, |steps| {
+        let at = at.min(steps.len());
+        (macros::insert_steps(steps, at, vec![macros::default_step(kind)]) > 0).then_some(at)
+    });
     if let Some(at) = added {
         refresh_list(hwnd, Some(at));
+        focus_panel(hwnd);
+    }
+}
+
+/// 「種類を変える」: 選んでいる手順を、選んだ種類の手順（内容は初期値）にする。
+unsafe fn on_change_kind(hwnd: HWND) {
+    let Some(index) = ui::list_index(hwnd, ID_LIST) else {
+        return;
+    };
+    let Some((kind, _)) = choose_kind(hwnd, ID_CHANGE_KIND, false) else {
+        return;
+    };
+    if change_steps(hwnd, |steps| macros::change_kind(steps, index, kind).then_some(())).is_some() {
+        refresh_list(hwnd, Some(index));
         focus_panel(hwnd);
     }
 }
@@ -754,7 +963,7 @@ unsafe fn on_duplicate(hwnd: HWND) {
     let Some(index) = ui::list_index(hwnd, ID_LIST) else {
         return;
     };
-    match with(|ctx| macros::duplicate_step(&mut ctx.steps, index)).flatten() {
+    match change_steps(hwnd, |steps| macros::duplicate_step(steps, index)) {
         Some(at) => refresh_list(hwnd, Some(at)),
         None => show_message(
             hwnd,
@@ -769,8 +978,12 @@ unsafe fn on_delete(hwnd: HWND) {
     let Some(index) = ui::list_index(hwnd, ID_LIST) else {
         return;
     };
-    let next = with(|ctx| macros::delete_step(&mut ctx.steps, index)).flatten();
+    let next = change_steps(hwnd, |steps| Some(macros::delete_step(steps, index))).flatten();
     refresh_list(hwnd, next);
+    if next.is_none() {
+        // 押せなくなったボタンにフォーカスが残らないように。
+        ui::focus(hwnd, ID_LIST);
+    }
 }
 
 /// 「上へ」「下へ」: 選んでいる手順を動かす。
@@ -778,13 +991,18 @@ unsafe fn on_move(hwnd: HWND, up: bool) {
     let Some(index) = ui::list_index(hwnd, ID_LIST) else {
         return;
     };
-    if let Some(to) = with(|ctx| macros::move_step(&mut ctx.steps, index, up)).flatten() {
+    if let Some(to) = change_steps(hwnd, |steps| macros::move_step(steps, index, up)) {
         refresh_list(hwnd, Some(to));
     }
 }
 
-/// 手順を検証する。誤りがあれば知らせて、その手順を選び、`None` を返す。
+/// 手順を検証する。誤りがあれば知らせて、その手順を選び、`None` を返す。右側の欄が誤りのまま
+/// （赤い文字が出ている）なら、その欄に移る（前の内容のまま進めてしまわないように）。
 unsafe fn compile_or_report(hwnd: HWND) -> Option<Vec<Step>> {
+    if let Some(id) = with(|ctx| ctx.invalid).flatten() {
+        ui::focus(hwnd, id);
+        return None;
+    }
     let steps = with(|ctx| ctx.steps.clone()).unwrap_or_default();
     match macros::compile_steps(&steps) {
         Ok(steps) => Some(steps),
@@ -806,12 +1024,48 @@ unsafe fn on_test(hwnd: HWND) {
     let Some(steps) = compile_or_report(hwnd) else {
         return;
     };
+    // 実行中は受け付けられない（前のテスト実行が、まだ始まっていないときも）。
+    if actions::macro_running() || with(|ctx| ctx.test.is_some()).unwrap_or(false) {
+        show_message(
+            hwnd,
+            "ほかのマクロを実行しています。終わってから、もう一度押してください（Esc で中止できます）。",
+            MB_ICONWARNING,
+        );
+        return;
+    }
     actions::run_macro_test(steps);
-    set_text(
-        hwnd,
-        ID_RUN_HINT,
-        "2 秒後に実行。入力先をクリックしてください（この画面のままなら実行しません。Esc で中止）。",
-    );
+    with(|ctx| ctx.test = Some(TestWatch::default()));
+    SetTimer(hwnd, TIMER_TEST, macros::TEST_WATCH_MS, None);
+}
+
+/// テスト実行の様子を見て、案内を書き直す。
+unsafe fn on_test_timer(hwnd: HWND) {
+    let running = actions::macro_running();
+    let delay = macro_exec::TEST_DELAY.as_millis() as u32;
+    let Some(state) = with(|ctx| ctx.test.as_mut().map(|t| t.tick(running, delay))).flatten() else {
+        let _ = KillTimer(hwnd, TIMER_TEST);
+        return;
+    };
+    let text = match state {
+        // 受け付けられたと分かるまでは出さない。
+        TestState::Waiting if !running => return,
+        TestState::Waiting => {
+            "2 秒後に実行。入力先をクリックしてください（この画面のままなら実行しません。Esc で中止）。"
+        }
+        TestState::Running => "実行しています（Esc で中止）。",
+        TestState::Finished => {
+            "テスト実行は終わりました。動かなかったときは、押したあと 2 秒以内に入力先をクリックしてください。"
+        }
+        TestState::NotStarted => "テスト実行を始められませんでした。もう一度お試しください。",
+    };
+    if matches!(state, TestState::Finished | TestState::NotStarted) {
+        let _ = KillTimer(hwnd, TIMER_TEST);
+        with(|ctx| ctx.test = None);
+    }
+    // 同じ文を書き直して、ちらつかせない。
+    if get_text(hwnd, ID_RUN_HINT) != text {
+        set_text(hwnd, ID_RUN_HINT, text);
+    }
 }
 
 /// 「いまの位置を入れる」: 秒読みを始める（終わったらマウスの位置を読む）。
@@ -865,19 +1119,21 @@ unsafe fn on_record(hwnd: HWND) {
         show_message(hwnd, &format!("手順は {MAX_STEPS} 個までです。"), MB_ICONWARNING);
         return;
     }
-    let text = ui::wide(
+    let position = if is_checked(hwnd, ID_REC_POS) {
+        "クリックは、画面のその位置をクリックする手順になります。"
+    } else {
+        "クリックの位置は記録しません（実行したときのマウスの位置でクリックします）。"
+    };
+    let text = format!(
         "記録を始めると、このウィンドウを隠します。そのあと行った操作（キー・クリック）を覚えます。\n\
-         終わるときは Pause キーを押してください（最長 120 秒）。Pause キーが無いときは、\
-         トレイのメニューから「キー割り当ての編集」を開くと終わります。\n\n\
-         記録した手順は、一覧で選んでいる手順の下に入れます。",
+         {position}\n\n\
+         終わるときは Pause キーを押してください（最長 120 秒。残り時間を画面の右下に出します）。\
+         Pause キーが無いときは、トレイのメニューから「キー割り当ての編集」を開くと終わります。\n\n\
+         記録した手順は、一覧で選んでいる手順の下に入れます。"
     );
-    let answer = MessageBoxW(
-        hwnd,
-        PCWSTR(text.as_ptr()),
-        w!("アタイの貼り付け"),
-        MB_OKCANCEL | MB_ICONINFORMATION,
-    );
-    if answer != IDOK || !IsWindow(hwnd).as_bool() {
+    if ui::ask_choice(hwnd, &text, &["記録を始める", "キャンセル"], 0) != Some(0)
+        || !IsWindow(hwnd).as_bool()
+    {
         return;
     }
     let Some(owner) = with(|ctx| {
@@ -889,7 +1145,76 @@ unsafe fn on_record(hwnd: HWND) {
     RECORDING_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);
     let _ = ShowWindow(hwnd, SW_HIDE);
     let _ = ShowWindow(owner, SW_HIDE);
+    show_notice(hwnd);
     SetTimer(hwnd, TIMER_RECORD_START, RECORD_START_DELAY_MS, None);
+}
+
+/// 記録の間の表示を、画面の右下に出す。手前に出すが、フォーカスは取らず、クリックは下のウィンドウへ
+/// そのまま通す（記録の邪魔をしない。上をクリックしても、下のアプリへのクリックとして記録される）。
+unsafe fn show_notice(hwnd: HWND) {
+    let dpi = GetDpiForWindow(hwnd);
+    let work = ui::cursor_work_area();
+    let (width, height) = (ui::scale(280, dpi), ui::scale(26, dpi));
+    let margin = ui::scale(12, dpi);
+    let Ok(notice) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        w!("STATIC"),
+        w!("まもなく記録を始めます"),
+        WINDOW_STYLE(WS_POPUP.0 | WS_BORDER.0 | SS_CENTER | SS_CENTERIMAGE),
+        work.right - width - margin,
+        work.bottom - height - margin,
+        width,
+        height,
+        None,
+        None,
+        None,
+        None,
+    ) else {
+        // 出せなくても記録はできる。
+        log::warn!("記録中の表示を作れませんでした");
+        return;
+    };
+    let _ = SetLayeredWindowAttributes(notice, COLORREF(0), 255, LWA_ALPHA);
+    if let Some(font) = with(|ctx| {
+        ctx.notice = notice;
+        ctx.font
+    }) {
+        SendMessageW(notice, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    }
+    let _ = SetWindowPos(
+        notice,
+        HWND_TOPMOST,
+        work.right - width - margin,
+        work.bottom - height - margin,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+}
+
+/// 記録の残り時間を書き直す。
+unsafe fn update_notice(hwnd: HWND) {
+    let Some((notice, Some(started))) = with(|ctx| (ctx.notice, ctx.record_started)) else {
+        let _ = KillTimer(hwnd, TIMER_RECORD_NOTICE);
+        return;
+    };
+    if !notice.is_invalid() {
+        let elapsed = GetTickCount().wrapping_sub(started);
+        let text = HSTRING::from(macros::recording_notice(elapsed, RECORD_LIMIT_MS));
+        let _ = SetWindowTextW(notice, &text);
+    }
+}
+
+/// 記録の間の表示を消す。
+unsafe fn close_notice(hwnd: HWND) {
+    let _ = KillTimer(hwnd, TIMER_RECORD_NOTICE);
+    let notice = with(|ctx| {
+        ctx.record_started = None;
+        std::mem::take(&mut ctx.notice)
+    });
+    if let Some(notice) = notice.filter(|n| !n.is_invalid()) {
+        let _ = DestroyWindow(notice);
+    }
 }
 
 /// 画面が隠れたあと: 記録を始める。
@@ -905,6 +1230,9 @@ unsafe fn start_recording(hwnd: HWND) {
         return;
     }
     SetTimer(hwnd, TIMER_RECORD_GUARD, RECORD_GUARD_MS, None);
+    with(|ctx| ctx.record_started = Some(GetTickCount()));
+    update_notice(hwnd);
+    SetTimer(hwnd, TIMER_RECORD_NOTICE, 250, None);
 }
 
 /// 記録を終え、画面を戻して、覚えた操作を手順にして入れる。
@@ -921,6 +1249,7 @@ unsafe fn finish_recording(hwnd: HWND) {
         return;
     };
     let events = keyboard::record_stop();
+    close_notice(hwnd);
     let _ = ShowWindow(owner, SW_SHOW);
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
@@ -948,9 +1277,9 @@ unsafe fn finish_recording(hwnd: HWND) {
     }
     let total = recorded.len();
     let at = ui::list_index(hwnd, ID_LIST).map_or(usize::MAX, |i| i + 1);
-    let Some((at, added)) = with(|ctx| {
-        let at = at.min(ctx.steps.len());
-        (at, macros::insert_steps(&mut ctx.steps, at, recorded))
+    let Some((at, added)) = change_steps(hwnd, |steps| {
+        let at = at.min(steps.len());
+        Some((at, macros::insert_steps(steps, at, recorded)))
     }) else {
         return;
     };
@@ -968,7 +1297,10 @@ unsafe fn finish_recording(hwnd: HWND) {
             macros::format_seconds(macros::MAX_TOTAL_MS)
         ));
     }
-    show_message(hwnd, &message, MB_ICONINFORMATION);
+    let undo = ui::ask_choice(hwnd, &message, &["このまま使う", "記録を取り消す"], 0) == Some(1);
+    if undo && IsWindow(hwnd).as_bool() {
+        on_undo(hwnd);
+    }
 }
 
 /// 「OK」: 手順を検証し、よければ結果にして閉じる。
@@ -982,8 +1314,9 @@ unsafe fn on_ok(hwnd: HWND) {
 
 /// 「キャンセル」・閉じるボタン: 変えていれば確かめてから閉じる。
 unsafe fn on_cancel(hwnd: HWND) {
-    let changed = with(|ctx| ctx.steps != ctx.original).unwrap_or(false);
-    if changed && !ui::ask_yes_no(hwnd, "変更した手順を保存せずに閉じますか？") {
+    // 誤りがあって反映していない欄も、書きかけの変更として扱う。
+    let changed = with(|ctx| ctx.steps != ctx.original || ctx.invalid.is_some()).unwrap_or(false);
+    if changed && !ui::ask_danger(hwnd, "変更した手順を保存せずに閉じますか？") {
         return;
     }
     close(hwnd);
@@ -1006,6 +1339,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 (ID_LIST, ui::LBN_SELCHANGE) => show_selected(hwnd),
                 (ID_LIST, LBN_DBLCLK) => focus_panel(hwnd),
                 (ID_ADD, ui::BN_CLICKED) => on_add(hwnd),
+                (ID_CHANGE_KIND, ui::BN_CLICKED) => on_change_kind(hwnd),
+                (ID_UNDO, ui::BN_CLICKED) => on_undo(hwnd),
                 (ID_DUPLICATE, ui::BN_CLICKED) => on_duplicate(hwnd),
                 (ID_DELETE, ui::BN_CLICKED) => on_delete(hwnd),
                 (ID_UP, ui::BN_CLICKED) => on_move(hwnd, true),
@@ -1033,6 +1368,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 TIMER_RECORD_START => start_recording(hwnd),
                 TIMER_RECORD_GUARD => finish_recording(hwnd),
                 TIMER_COUNTDOWN => on_countdown(hwnd),
+                TIMER_TEST => on_test_timer(hwnd),
+                TIMER_RECORD_NOTICE => update_notice(hwnd),
                 _ => {}
             }
             LRESULT(0)
@@ -1059,7 +1396,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_DPICHANGED => {
             let old = with(|ctx| ctx.font);
             let font = ui::on_dpi_changed(hwnd, ITEMS, wparam, lparam, old.unwrap_or_default());
-            with(|ctx| ctx.font = font);
+            // 文字の大きさが変わるので、一覧の横スクロールの幅を測り直す。
+            let rows = with(|ctx| {
+                ctx.font = font;
+                macros::step_rows(&ctx.steps)
+            });
+            ui::fit_list_width(hwnd, ID_LIST, &rows.unwrap_or_default());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1067,6 +1409,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = KillTimer(hwnd, TIMER_RECORD_START);
             let _ = KillTimer(hwnd, TIMER_RECORD_GUARD);
             let _ = KillTimer(hwnd, TIMER_COUNTDOWN);
+            let _ = KillTimer(hwnd, TIMER_TEST);
+            close_notice(hwnd);
             let _ = RECORDING_WINDOW.compare_exchange(
                 hwnd.0 as isize,
                 0,

@@ -71,13 +71,13 @@ impl Stop {
         }
     }
 
-    /// 画面に出す短いお知らせ。
+    /// 画面に出すお知らせ。
     fn notice(self) -> &'static str {
         match self {
-            Stop::Cancelled | Stop::TooManySteps => "中止",
-            Stop::TimeUp => "時間切れ",
-            Stop::Hung => "応答なし",
-            Stop::OwnWindow => "入力先なし",
+            Stop::Cancelled | Stop::TooManySteps => "マクロを中止しました",
+            Stop::TimeUp => "時間の上限を超えたので中止しました",
+            Stop::Hung => "アプリが応答しないので中止しました",
+            Stop::OwnWindow => "入力先がないので始めませんでした",
         }
     }
 }
@@ -100,7 +100,7 @@ unsafe fn run_with_delay(steps: &[Step], held: &Hotkey, delay: Duration) {
     // 設定の読み込みや画面で検証済みのはずだが、念のため（中身の無いくり返しなどで止まらないように）。
     if let Err(e) = macros::validate_steps(steps) {
         log::warn!("マクロ: 手順に誤りがあるため実行しません: {e}");
-        ime_indicator::notify("不可");
+        ime_indicator::notify("マクロの手順に誤りがあります");
         return;
     }
     // 止める頼みを消してから「実行中」にする（逆だと、その間の頼みを消してしまう）。
@@ -137,7 +137,7 @@ unsafe fn run_with_delay(steps: &[Step], held: &Hotkey, delay: Duration) {
                 macros::format_seconds(elapsed.as_millis() as u64)
             );
             if elapsed > NOTIFY_DONE_AFTER + delay {
-                ime_indicator::notify("完了");
+                ime_indicator::notify("マクロが終わりました");
             }
         }
         Err(stop) => {

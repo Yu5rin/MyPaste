@@ -36,16 +36,23 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+use windows::Win32::UI::Controls::{EM_SETREADONLY, EM_SETSEL};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor,
     GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongPtrW, IsHungAppWindow,
     SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_NULL,
-    GetWindowThreadProcessId, KillTimer, MessageBoxW, PeekMessageW, PostMessageW,
+    GetDlgItem, GetTopWindow, GetWindow, GetWindowTextLengthW, IsIconic, IsWindowVisible,
+    SendMessageW, ShowWindow, GW_HWNDNEXT, IDCANCEL, MB_ICONERROR, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WS_EX_NOACTIVATE,
+    GetWindowThreadProcessId, KillTimer, PeekMessageW, PostMessageW,
     PostQuitMessage, PostThreadMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
     SetWindowPos, TranslateMessage, GA_ROOT, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, PM_NOREMOVE,
+    MSG, PM_NOREMOVE,
     PM_QS_SENDMESSAGE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL, WM_APP,
     WM_CLIPBOARDUPDATE, WM_DESTROYCLIPBOARD, WM_ENDSESSION, WM_QUIT, WM_RENDERALLFORMATS,
     WM_RENDERFORMAT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -55,6 +62,7 @@ use crate::clip_history::{self, History, MenuPosition};
 use crate::clip_images::{self, Index, Part};
 use crate::hotkey_rules::{self, Action, LocalTime};
 use crate::remap_logic::Hotkey;
+use crate::ui::{self, item, Item, Kind, SingleWindow};
 use crate::config::Snippet;
 use crate::{clip_image_store, clip_store, config, history_window, snippet_window, ime_indicator, keyboard, macro_exec, ocr, remap_logic, sendinput, text_transform};
 
@@ -304,7 +312,7 @@ pub fn run_macro_test(steps: Vec<crate::macros::Step>) {
     if WORKER_WINDOW.load(Ordering::SeqCst) == 0 || macro_exec::is_running() {
         return;
     }
-    ime_indicator::notify("2秒後");
+    ime_indicator::notify("2 秒後に始めます");
     enqueue(Request {
         test: true,
         ..Request::new(Action::Macro(steps), Hotkey::NONE)
@@ -418,6 +426,87 @@ pub fn dispatch(action: Action, held: Hotkey) {
 pub fn set_history_config(config: HistoryConfig) {
     *HISTORY_CONFIG.lock().unwrap_or_else(|p| p.into_inner()) = config;
     post_to_worker(WM_APP_HISTORY);
+}
+
+/// クリップボードの履歴を記録しているか（履歴が ON か、履歴の一覧を出すキー割り当てがあるか）。
+/// 記録していないときは、一覧も出せない。
+pub fn history_recording() -> bool {
+    history_config().record
+}
+
+/// 前面を戻したウィンドウが、本当に前面になるのを待つ時間の上限と間隔。
+const REACTIVATE_WAIT: Duration = Duration::from_millis(300);
+const REACTIVATE_POLL: Duration = Duration::from_millis(10);
+
+/// 履歴の一覧を出す（トレイメニューから）。メニューを出すと、使っていたアプリは前面でなくなる
+/// ので、いちばん手前にあるアプリに前面を戻してから出す（選んだものをそこへ貼り付けられるように）。
+pub fn open_history_list() {
+    unsafe {
+        if let Some(window) = front_app_window() {
+            let _ = SetForegroundWindow(window);
+            let since = Instant::now();
+            while GetForegroundWindow() != window && since.elapsed() < REACTIVATE_WAIT {
+                std::thread::sleep(REACTIVATE_POLL);
+            }
+        }
+        // このアプリが前面のままだと、選んだものの貼り付け先が無い。
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            ime_indicator::notify("貼り付け先の画面を選んでから、もう一度開いてください");
+            return;
+        }
+    }
+    dispatch(Action::ClipboardHistory, Hotkey::NONE);
+}
+
+/// いちばん手前にある、ほかのアプリのウィンドウ（タスクバー・デスクトップ・最小化したもの・
+/// 隠れたものと、このアプリ自身は除く）。
+unsafe fn front_app_window() -> Option<HWND> {
+    let own = GetCurrentProcessId();
+    let mut next = GetTopWindow(None).ok();
+    // 常に手前に出す道具のウィンドウより、使っていたアプリを優先する。
+    let mut topmost = None;
+    while let Some(window) = next {
+        if is_front_app(window, own) {
+            if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                return Some(window);
+            }
+            topmost.get_or_insert(window);
+        }
+        next = GetWindow(window, GW_HWNDNEXT).ok();
+    }
+    topmost
+}
+
+unsafe fn is_front_app(window: HWND, own: u32) -> bool {
+    // このアプリの画面は、題名を聞く前に除く（別のスレッドの画面へ問い合わせないように）。
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    if pid == own {
+        return false;
+    }
+    if !IsWindowVisible(window).as_bool()
+        || IsIconic(window).as_bool()
+        || GetWindowTextLengthW(window) == 0
+        || window == GetShellWindow()
+    {
+        return false;
+    }
+    let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+    if style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+        return false;
+    }
+    // ストアアプリなどは、見えていない間も「見えている」ウィンドウを持っていることがある。
+    let mut cloaked = 0u32;
+    let known = DwmGetWindowAttribute(
+        window,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut core::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok();
+    !(known && cloaked != 0)
 }
 
 /// 覚えている履歴（保存したものも）を消す（設定画面の「履歴を消す」）。
@@ -983,7 +1072,7 @@ pub(crate) unsafe fn run(target: &str, args: &str) {
     // 32 以下は失敗（ShellExecuteW の仕様）。
     if result.0 as isize <= 32 {
         log::error!("キー割り当て: 開けませんでした（{target}、コード {}）", result.0 as isize);
-        ime_indicator::notify("失敗");
+        ime_indicator::notify("開けませんでした");
     }
 }
 
@@ -993,13 +1082,13 @@ pub(crate) unsafe fn paste_plain(held: &Hotkey) {
     let Some(text) = read_clipboard_text() else {
         log::debug!("キー割り当て: クリップボードに文字が無いため、書式なし貼り付けをしません");
         sendinput::release_modifiers(held);
-        ime_indicator::notify("空");
+        ime_indicator::notify("クリップボードに文字がありません");
         return;
     };
     if let Err(e) = write_clipboard(&text, false) {
         log::error!("キー割り当て: クリップボードに書き込めませんでした: {e}");
         sendinput::release_modifiers(held);
-        ime_indicator::notify("失敗");
+        ime_indicator::notify("クリップボードを使えませんでした");
         return;
     }
     log::debug!("キー割り当て: 書式なしで貼り付けます（{} 文字）", text.chars().count());
@@ -1012,13 +1101,13 @@ unsafe fn paste_transformed(held: &Hotkey, transforms: &[text_transform::Transfo
     let Some(text) = read_clipboard_text() else {
         log::debug!("キー割り当て: クリップボードに文字が無いため、整えて貼り付けをしません");
         sendinput::release_modifiers(held);
-        ime_indicator::notify("空");
+        ime_indicator::notify("クリップボードに文字がありません");
         return;
     };
     let text = text_transform::apply(&text, transforms);
     if text.is_empty() {
         sendinput::release_modifiers(held);
-        ime_indicator::notify("空");
+        ime_indicator::notify("整えたら文字がなくなりました");
         return;
     }
     log::debug!(
@@ -1053,14 +1142,10 @@ unsafe fn show_history_until_closed() {
         let config = history_config();
         let items = history_items();
         let snippets = snippets();
-        if items.is_empty() && snippets.is_empty() {
-            ime_indicator::notify("空");
-            return;
-        }
         let Some(outcome) =
             history_window::choose(items, snippets, config.view, target, resume.take())
         else {
-            ime_indicator::notify("不可");
+            ime_indicator::notify("一覧を開けませんでした");
             return;
         };
         // Ctrl を押しながら選んだときも、出したままにする（続けていくつも貼り付けられる）。
@@ -1250,7 +1335,7 @@ unsafe fn resolve_pick(
             };
             let text = text_transform::quick_format(&text, format);
             if text.is_empty() {
-                ime_indicator::notify("空");
+                ime_indicator::notify("整えたら文字がなくなりました");
                 return None;
             }
             Some(Part::Text(text))
@@ -1266,7 +1351,7 @@ unsafe fn resolve_pick(
 unsafe fn recognize_image(id: u64) -> Option<String> {
     let Some(dib) = clip_image_store::load_image(id) else {
         log::warn!("画像の履歴: 文字を読み取る画像を読めませんでした");
-        ime_indicator::notify("不可");
+        ime_indicator::notify("画像を読めませんでした");
         return None;
     };
     // 読み取りは時間がかかることがあるので、別のスレッドで行い、その間もメッセージを処理する。
@@ -1274,7 +1359,7 @@ unsafe fn recognize_image(id: u64) -> Option<String> {
     pump_messages_until(OCR_WAIT, || worker.is_finished());
     if !worker.is_finished() {
         log::warn!("画像の履歴: 文字の読み取りが終わらないため、やめました");
-        ime_indicator::notify("不可");
+        ime_indicator::notify("文字の読み取りが終わりませんでした");
         return None;
     }
     match worker.join() {
@@ -1284,22 +1369,22 @@ unsafe fn recognize_image(id: u64) -> Option<String> {
         }
         Ok(Ok(_)) => {
             log::debug!("画像の履歴: 画像から文字を読み取れませんでした");
-            ime_indicator::notify("文字なし");
+            ime_indicator::notify("画像に文字が見つかりません");
             None
         }
         Ok(Err(ocr::Failure::NoLanguage)) => {
             log::warn!("画像の履歴: 文字を読み取れる言語が Windows に入っていません");
-            ime_indicator::notify("OCR なし");
+            ime_indicator::notify("Windows に文字認識の言語がありません");
             None
         }
         Ok(Err(ocr::Failure::Failed(e))) => {
             log::warn!("画像の履歴: 文字を読み取れませんでした: {e}");
-            ime_indicator::notify("不可");
+            ime_indicator::notify("文字を読み取れませんでした");
             None
         }
         Err(_) => {
             log::warn!("画像の履歴: 文字の読み取りが途中で止まりました");
-            ime_indicator::notify("不可");
+            ime_indicator::notify("文字を読み取れませんでした");
             None
         }
     }
@@ -1350,14 +1435,14 @@ fn pinned_count() -> usize {
 unsafe fn paste_image(id: u64) {
     let Some(dib) = clip_image_store::load_image(id) else {
         log::warn!("画像の履歴: 画像を読めませんでした");
-        ime_indicator::notify("不可");
+        ime_indicator::notify("画像を読めませんでした");
         return;
     };
     log::debug!("画像の履歴から貼り付けます（{} KB）", dib.len() / 1024);
     let saved = save_clipboard();
     if let Err(e) = offer_image(dib) {
         log::warn!("画像の履歴: クリップボードを使えません: {e}");
-        ime_indicator::notify("不可");
+        ime_indicator::notify("クリップボードを使えませんでした");
         return;
     }
     send_history_paste();
@@ -1367,10 +1452,10 @@ unsafe fn paste_image(id: u64) {
     finish_offer(&saved, CF_DIB);
     if target_hung {
         log::warn!("画像の履歴: 貼り付け先が応答しないため、貼り付けをやめました");
-        ime_indicator::notify("応答なし");
+        ime_indicator::notify("貼り付け先が応答しません");
     } else if !accepted {
         log::debug!("画像の履歴: 貼り付け先が画像を受け取りませんでした");
-        ime_indicator::notify("不可");
+        ime_indicator::notify("ここには画像を貼り付けられません");
     }
 }
 
@@ -1380,7 +1465,7 @@ pub(crate) unsafe fn paste_snippet(held: &Hotkey, name: &str) {
     let Some(snippet) = found else {
         log::warn!("キー割り当て: 定型文「{name}」が見つかりません");
         sendinput::release_modifiers(held);
-        ime_indicator::notify("なし");
+        ime_indicator::notify("定型文が見つかりません");
         return;
     };
     let text = hotkey_rules::expand_placeholders(&snippet.text, &local_time());
@@ -1421,7 +1506,7 @@ fn register_snippets(texts: &[String]) {
     }
     if let Err(e) = config::save_snippets(&list) {
         log::error!("定型文を保存できませんでした: {e}");
-        ime_indicator::notify("失敗");
+        ime_indicator::notify("定型文を保存できませんでした");
         return;
     }
     log::info!("履歴から定型文に {added} 件を登録しました");
@@ -1430,16 +1515,31 @@ fn register_snippets(texts: &[String]) {
     set_snippets(list);
 }
 
-/// 開いている一覧の表示（2 つ以上同時に開かない）。
-static LIST_OPEN: AtomicBool = AtomicBool::new(false);
+// ---- キー割り当ての一覧の画面 ----
+
+/// 開いている一覧の画面（2 つ以上同時に開かない）。
+static LIST_WINDOW: SingleWindow = SingleWindow::new();
+
+const ID_LIST_TEXT: i32 = 701;
+/// 「閉じる」（Esc と同じ）。
+const ID_LIST_CLOSE: i32 = IDCANCEL.0;
+/// 一覧の画面の中身の大きさ（96 DPI 基準）。
+const LIST_W: i32 = 620;
+const LIST_H: i32 = 440;
+const LIST_ITEMS: &[Item] = &[
+    item(ID_LIST_TEXT, Kind::MultiEdit, "", 12, 12, 596, 376),
+    item(ID_LIST_CLOSE, Kind::DefaultButton, "閉じる", 508, 400, 100, 28),
+];
+
+thread_local! {
+    /// 一覧の画面のフォント（閉じるときに削除する）。
+    static LIST_FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
+}
 
 /// 値貼り付けのキーと、キー割り当ての一覧を表示する（トレイメニューとキー割り当てから使う）。
-/// 閉じるまで待たない。
+/// 閉じるまで待たない。件数が多くても読めるよう、スクロールできる読み取り専用の画面に出す。
 pub fn show_assignment_list() {
-    if LIST_OPEN.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
+    LIST_WINDOW.open(|| {
         let settings = config::Settings::load();
         let apps = remap_logic::effective_target_apps(&settings.remap.target_apps);
         let text = hotkey_rules::list_text(
@@ -1447,17 +1547,83 @@ pub fn show_assignment_list() {
             keyboard::rules_enabled(),
             &settings.hotkeys,
         );
-        let text = HSTRING::from(text);
-        unsafe {
-            MessageBoxW(
-                None,
-                &text,
-                w!("アタイの貼り付け - キー割り当ての一覧"),
-                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
-            );
-        }
-        LIST_OPEN.store(false, Ordering::SeqCst);
+        unsafe { list_thread_main(&text) };
     });
+}
+
+/// 一覧の画面が開いていれば閉じる（アプリの終了時に呼ぶ）。
+pub fn close_assignment_list() {
+    LIST_WINDOW.close();
+}
+
+unsafe fn list_thread_main(text: &str) {
+    ui::init_common_controls();
+    let Some(hwnd) = ui::create_top_window(
+        w!("AtaiPasteAssignmentList"),
+        Some(list_wnd_proc),
+        "キー割り当ての一覧 - アタイの貼り付け",
+    ) else {
+        log::error!("キー割り当ての一覧の画面を作成できませんでした");
+        ui::show_message(
+            HWND::default(),
+            "キー割り当ての一覧を開けませんでした。\n\
+             ほかの画面を閉じてから、もう一度お試しください。",
+            MB_ICONERROR,
+        );
+        return;
+    };
+    let dpi = ui::fit_dpi(GetDpiForWindow(hwnd), LIST_W, LIST_H);
+    let font = ui::create_ui_font(dpi);
+    LIST_FONT.with(|f| f.set(font));
+    ui::create_controls(hwnd, LIST_ITEMS, font);
+    if let Ok(edit) = GetDlgItem(hwnd, ID_LIST_TEXT) {
+        SendMessageW(edit, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+    }
+    // 複数行の欄は改行を \r\n で渡す。
+    ui::set_text(hwnd, ID_LIST_TEXT, &text.replace('\n', "\r\n"));
+    ui::place_window(hwnd, dpi, LIST_W, LIST_H);
+    ui::layout(hwnd, LIST_ITEMS, dpi);
+    LIST_WINDOW.set_window(hwnd);
+
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    // キー割り当てから出したときは前面にできないことがあるので、隠れないよう手前に出す。
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let _ = SetForegroundWindow(hwnd);
+    // 矢印キーや PageDown で、すぐにスクロールできるようにする。
+    ui::focus(hwnd, ID_LIST_TEXT);
+    if let Ok(edit) = GetDlgItem(hwnd, ID_LIST_TEXT) {
+        SendMessageW(edit, EM_SETSEL, WPARAM(0), LPARAM(0));
+    }
+
+    ui::run_message_loop(hwnd);
+    let _ = DeleteObject(LIST_FONT.with(Cell::get));
+}
+
+unsafe extern "system" fn list_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            if (wparam.0 & 0xFFFF) as i32 == ID_LIST_CLOSE {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE | ui::WM_APP_FORCE_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let old = LIST_FONT.with(Cell::get);
+            let font = ui::on_dpi_changed(hwnd, LIST_ITEMS, wparam, lparam, old);
+            LIST_FONT.with(|f| f.set(font));
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            LIST_WINDOW.set_window(HWND::default());
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 /// 文字をまとめて（一度に）貼り付ける。貼り付けを受け付けない入力欄では 1 文字ずつ入力する。
@@ -1498,7 +1664,7 @@ unsafe fn paste_text_with(held: &Hotkey, text: &str, send_paste: impl FnOnce()) 
     if target_hung {
         // 最後まで応答が無い。入力しても届かず、あとでまとめて入ってしまうので、あきらめる。
         log::warn!("キー割り当て: 貼り付け先が応答しないため、貼り付けをやめました");
-        ime_indicator::notify("応答なし");
+        ime_indicator::notify("貼り付け先が応答しません");
     } else if !accepted {
         log::debug!(
             "キー割り当て: 貼り付けを受け付けない入力欄のため、1 文字ずつ入力します（{}）",
@@ -2073,7 +2239,7 @@ unsafe fn toggle_topmost() {
             "キー割り当て: 常に手前に表示を切り替えられませんでした（{}）",
             crate::excel_check::foreground_process_name().unwrap_or_else(|| "不明".into())
         );
-        ime_indicator::notify("不可");
+        ime_indicator::notify("このウィンドウは切り替えられません");
         return;
     }
     log::info!(
@@ -2081,7 +2247,7 @@ unsafe fn toggle_topmost() {
         if now_topmost { "ON" } else { "OFF" },
         crate::excel_check::foreground_process_name().unwrap_or_else(|| "不明".into())
     );
-    ime_indicator::notify(if now_topmost { "固定" } else { "解除" });
+    ime_indicator::notify(if now_topmost { "手前に固定しました" } else { "固定を解除しました" });
 }
 
 unsafe fn is_topmost(window: HWND) -> bool {

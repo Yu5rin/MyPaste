@@ -11,7 +11,8 @@
 //! - エクスプローラーが再起動すると、トレイのアイコンは消える。Windows が知らせる
 //!   `TaskbarCreated` を受けて、同じアイコン・ツールチップで登録し直す。
 //! - お知らせ（[`Menu::notify`]）は、トレイの吹き出し（通知）で出す。
-//! - 一時停止している間は、OFF のアイコンにし、ツールチップに「一時停止中」と出す。
+//! - ツールチップには、機能ごとの ON/OFF も出す（メニューを開かなくても分かるように）。
+//! - 一時停止している間は、OFF のアイコンにし、ツールチップに「一時停止中」と残り時間を出す。
 //!   機能ごとの ON/OFF の項目は、選べないようにする（解除したときに元の状態へ戻すため）。
 
 use std::cell::RefCell;
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -34,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadImageW, SetTimer, WM_TIMER,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MF_CHECKED,
-    MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
+    MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
     WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     WS_POPUP,
@@ -64,11 +65,15 @@ const CMD_REMAP: usize = 1;
 const CMD_HOTKEYS: usize = 2;
 const CMD_HISTORY: usize = 3;
 const CMD_IME: usize = 4;
-const CMD_PAUSE: usize = 5;
+const CMD_RESUME: usize = 5;
+const CMD_PAUSE_30: usize = 6;
+const CMD_PAUSE_60: usize = 7;
+const CMD_PAUSE_MANUAL: usize = 8;
 const CMD_SETTINGS: usize = 10;
 const CMD_HOTKEY_WINDOW: usize = 11;
 const CMD_SNIPPETS: usize = 12;
 const CMD_LIST: usize = 13;
+const CMD_HISTORY_LIST: usize = 14;
 const CMD_STARTUP: usize = 20;
 const CMD_UPDATE: usize = 21;
 const CMD_HELP: usize = 22;
@@ -97,20 +102,121 @@ pub struct State {
     pub ime_indicator: bool,
     /// Windows の起動時（サインイン時）に自動で起動するか。
     pub startup: bool,
-    /// 一時停止しているときは、解除する日時。機能ごとの ON/OFF（上の項目）は利用者が選んだ
+    /// 一時停止しているときは、いつまで止めるか。機能ごとの ON/OFF（上の項目）は利用者が選んだ
     /// ままで、一時停止の間だけ止める。
-    pub paused_until: Option<SystemTime>,
+    pub pause: Option<Pause>,
 }
 
 impl State {
     /// アイコンを ON の絵柄にするか（値貼り付けが有効で、一時停止していないとき）。
     fn icon_on(&self) -> bool {
-        self.remap && self.paused_until.is_none()
+        self.remap && self.pause.is_none()
+    }
+
+    /// ツールチップの文。`title` はアプリ名（更新の取得中は進捗つき）。
+    /// Windows の上限（127 文字）に収まる長さにする。
+    fn tooltip(&self, title: &str, now: SystemTime) -> String {
+        if let Some(pause) = self.pause {
+            return format!("{title}\n{}", pause.status(now));
+        }
+        let mark = |on: bool| if on { "ON" } else { "OFF" };
+        format!(
+            "{title}\n値貼り付け: {}\nキー割り当て: {}\n履歴の記録: {}\n入力モードの表示: {}",
+            mark(self.remap),
+            mark(self.hotkeys),
+            mark(self.history),
+            mark(self.ime_indicator),
+        )
+    }
+}
+
+/// 一時停止する長さ（メニューで選ぶ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseLength {
+    Minutes(u64),
+    /// 利用者が解除するまで。
+    Manual,
+}
+
+/// いつまで一時停止するか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    /// `until` まで。`length` は選んだ長さ（時計が戻されたときに、これより長く止めない）。
+    Until { until: SystemTime, length: Duration },
+    /// 利用者が解除するまで。
+    Manual,
+}
+
+/// 一時停止を続けるか（[`Pause::check`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseCheck {
+    Continue(Pause),
+    Expired,
+}
+
+impl Pause {
+    pub fn start(length: PauseLength, now: SystemTime) -> Pause {
+        match length {
+            PauseLength::Minutes(minutes) => {
+                let length = Duration::from_secs(minutes * 60);
+                Pause::Until { until: now + length, length }
+            }
+            PauseLength::Manual => Pause::Manual,
+        }
+    }
+
+    /// 解除する時刻を過ぎたか確かめる。
+    pub fn check(self, now: SystemTime) -> PauseCheck {
+        let Pause::Until { until, length } = self else {
+            return PauseCheck::Continue(self);
+        };
+        match until.duration_since(now) {
+            Ok(left) if left > length => {
+                // 時計が戻された。止める長さが、選んだ長さを超えないようにする。
+                PauseCheck::Continue(Pause::Until { until: now + length, length })
+            }
+            Ok(left) if !left.is_zero() => PauseCheck::Continue(self),
+            _ => PauseCheck::Expired,
+        }
+    }
+
+    /// 残り（分）。利用者が解除するまでなら `None`。解除の時刻を過ぎていても、メインスレッドが
+    /// 解除するまでは 1 分とする。
+    fn left(self, now: SystemTime) -> Option<u64> {
+        match self {
+            Pause::Until { until, .. } => Some(minutes_left(until, now).max(1)),
+            Pause::Manual => None,
+        }
+    }
+
+    /// ツールチップに出す文。
+    fn status(self, now: SystemTime) -> String {
+        match self.left(now) {
+            Some(left) => format!("一時停止中（あと {left} 分）"),
+            None => "一時停止中（解除するまで）".to_string(),
+        }
+    }
+
+    /// 解除するメニューの項目の文。
+    fn resume_label(self, now: SystemTime) -> String {
+        match self.left(now) {
+            Some(left) => format!("一時停止を解除（あと {left} 分）(&Z)"),
+            None => "一時停止を解除(&Z)".to_string(),
+        }
+    }
+
+    /// 一時停止を始めたときのお知らせ。
+    pub fn started_text(self, now: SystemTime) -> String {
+        let until = match self.left(now) {
+            Some(left) => format!("{left} 分後に、自動で元に戻ります。"),
+            None => "解除するまで止めたままにします。".to_string(),
+        };
+        format!("一時停止しました。{until}メニューの「一時停止を解除」で、すぐに戻せます。")
     }
 }
 
 /// 一時停止を解除するまでの残り（分。端数は切り上げる。過ぎていれば 0）。
-pub fn minutes_left(until: SystemTime, now: SystemTime) -> u64 {
+fn minutes_left(until: SystemTime, now: SystemTime) -> u64 {
     until
         .duration_since(now)
         .map(|d| d.as_secs().div_ceil(60))
@@ -120,7 +226,17 @@ pub fn minutes_left(until: SystemTime, now: SystemTime) -> u64 {
 /// トレイのスレッドと共有するもの。
 struct Shared {
     state: State,
-    tooltip: String,
+    /// ツールチップの 1 行目（アプリ名。更新の取得中は進捗つき）。
+    title: String,
+    /// 最後にトレイへ渡した絵柄（ON か）とツールチップ（変わったときだけ渡し直す）。
+    shown: Option<(bool, String)>,
+}
+
+impl Shared {
+    /// 今出すべき絵柄（ON か）とツールチップ。
+    fn face(&self) -> (bool, String) {
+        (self.state.icon_on(), self.state.tooltip(&self.title, SystemTime::now()))
+    }
 }
 
 thread_local! {
@@ -147,33 +263,32 @@ impl Menu {
         HWND(self.window.load(Ordering::SeqCst) as *mut core::ffi::c_void)
     }
 
-    /// 状態を書き換える（次にメニューを開いたときから表示に出る）。値貼り付けの ON/OFF や
-    /// 一時停止が変わったら、アイコンの絵柄とツールチップも替える。
+    /// 状態を書き換える（次にメニューを開いたときから表示に出る）。アイコンの絵柄やツールチップが
+    /// 変わるときは、それも替える。何も変えずに呼ぶと、一時停止の残り時間だけを出し直す。
     pub fn update(&self, change: impl FnOnce(&mut State)) {
-        let (before, after) = {
+        let changed = {
             let mut shared = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            let before = (shared.state.icon_on(), shared.state.paused_until.is_some());
             change(&mut shared.state);
-            (before, (shared.state.icon_on(), shared.state.paused_until.is_some()))
+            shared.shown.as_ref() != Some(&shared.face())
         };
-        if before != after {
+        if changed {
             unsafe { notify_icon(self.hwnd(), NIM_MODIFY, NIF_ICON | NIF_TIP, &self.shared, None) };
         }
     }
 
     /// ダウンロードの進捗をツールチップに表示する。
     pub fn set_progress(&self, percent: u64) {
-        self.set_tooltip(format!("{} - 更新を取得中 {percent}%", app_title()));
+        self.set_title(format!("{} - 更新を取得中 {percent}%", app_title()));
     }
 
     /// ツールチップを通常の表示に戻す。
     pub fn clear_progress(&self) {
-        self.set_tooltip(app_title());
+        self.set_title(app_title());
     }
 
-    fn set_tooltip(&self, tooltip: String) {
-        self.shared.lock().unwrap_or_else(|p| p.into_inner()).tooltip = tooltip;
-        unsafe { notify_icon(self.hwnd(), NIM_MODIFY, NIF_TIP, &self.shared, None) };
+    fn set_title(&self, title: String) {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).title = title;
+        unsafe { notify_icon(self.hwnd(), NIM_MODIFY, NIF_ICON | NIF_TIP, &self.shared, None) };
     }
 
     /// トレイの吹き出し（通知）でお知らせを出す。作業を止めないお知らせに使う。
@@ -200,7 +315,8 @@ impl Drop for Menu {
 pub fn build(tx: Sender<TrayMessage>, state: State) -> Result<Menu, String> {
     let shared = Arc::new(Mutex::new(Shared {
         state,
-        tooltip: app_title(),
+        title: app_title(),
+        shown: None,
     }));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
     let thread_shared = Arc::clone(&shared);
@@ -291,13 +407,12 @@ unsafe fn notify_icon(
         return false;
     }
     let (on, tooltip) = {
-        let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-        let tooltip = if shared.state.paused_until.is_some() {
-            format!("{}（一時停止中）", shared.tooltip)
-        } else {
-            shared.tooltip.clone()
-        };
-        (shared.state.icon_on(), tooltip)
+        let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let face = shared.face();
+        if flags.contains(NIF_ICON | NIF_TIP) {
+            shared.shown = Some(face.clone());
+        }
+        face
     };
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -436,27 +551,38 @@ unsafe fn show_menu(hwnd: HWND) {
     let title = wide(&app_title());
     let _ = AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, PCWSTR(title.as_ptr()));
     separator();
-    // 機能の ON/OFF。一時停止している間は選べない（チェックは利用者が選んだ状態のまま出し、
-    // 解除するとその状態に戻る）。
-    let switchable = state.paused_until.is_none();
-    add(CMD_REMAP, &format!("値貼り付け（{}）(&V)", state.remap_hotkey), state.remap, switchable);
-    add(CMD_HOTKEYS, "キー割り当て(&K)", state.hotkeys, switchable);
-    add(CMD_HISTORY, "クリップボードの履歴(&H)", state.history, switchable);
-    add(CMD_IME, "入力モードの表示(&I)", state.ime_indicator, switchable);
-    match state.paused_until {
-        Some(until) => {
-            // 解除の時刻を過ぎていても、メインスレッドが解除するまでは 1 分と出す。
-            let left = minutes_left(until, SystemTime::now()).max(1);
-            item(CMD_PAUSE, &format!("一時停止を解除（あと {left} 分）(&Z)"), true);
+    // 機能の ON/OFF。画面を開く項目と区別できるよう、動作の言葉にする。一時停止している間は
+    // 選べない（チェックは利用者が選んだ状態のまま出し、解除するとその状態に戻る）。
+    let running = state.pause.is_none();
+    add(CMD_REMAP, &format!("値貼り付けを使う（{}）(&V)", state.remap_hotkey), state.remap, running);
+    add(CMD_HOTKEYS, "キー割り当てを使う(&K)", state.hotkeys, running);
+    add(CMD_HISTORY, "クリップボードの履歴を記録する(&H)", state.history, running);
+    add(CMD_IME, "入力モードを表示する(&I)", state.ime_indicator, running);
+    match state.pause {
+        Some(pause) => item(CMD_RESUME, &pause.resume_label(SystemTime::now()), false),
+        None => {
+            // 長さを選ぶ子メニュー（親のメニューを片付けると、一緒に片付く）。
+            if let Ok(lengths) = CreatePopupMenu() {
+                for (id, text) in [
+                    (CMD_PAUSE_30, w!("30 分(&3)")),
+                    (CMD_PAUSE_60, w!("1 時間(&1)")),
+                    (CMD_PAUSE_MANUAL, w!("解除するまで(&M)")),
+                ] {
+                    let _ = AppendMenuW(lengths, MF_STRING, id, text);
+                }
+                if AppendMenuW(menu, MF_POPUP, lengths.0 as usize, w!("一時停止(&Z)")).is_err() {
+                    let _ = DestroyMenu(lengths);
+                }
+            }
         }
-        None => item(CMD_PAUSE, "30 分間 一時停止(&Z)", false),
     }
     separator();
     // 画面を開く。
+    add(CMD_HISTORY_LIST, "履歴の一覧を開く(&C)...", false, running);
     item(CMD_SETTINGS, "設定(&S)...", false);
     item(CMD_HOTKEY_WINDOW, "キー割り当ての編集(&E)...", false);
     item(CMD_SNIPPETS, "定型文の編集(&T)...", false);
-    item(CMD_LIST, "キー割り当ての一覧(&L)", false);
+    item(CMD_LIST, "キー割り当ての一覧(&L)...", false);
     separator();
     item(CMD_STARTUP, "Windows の起動時に実行(&R)", state.startup);
     item(CMD_UPDATE, "更新を確認(&U)", false);
@@ -485,7 +611,11 @@ unsafe fn show_menu(hwnd: HWND) {
         CMD_HOTKEYS => TrayMessage::ToggleHotkeys,
         CMD_HISTORY => TrayMessage::ToggleHistory,
         CMD_IME => TrayMessage::ToggleImeIndicator,
-        CMD_PAUSE => TrayMessage::TogglePause,
+        CMD_RESUME => TrayMessage::Resume,
+        CMD_PAUSE_30 => TrayMessage::Pause(PauseLength::Minutes(30)),
+        CMD_PAUSE_60 => TrayMessage::Pause(PauseLength::Minutes(60)),
+        CMD_PAUSE_MANUAL => TrayMessage::Pause(PauseLength::Manual),
+        CMD_HISTORY_LIST => TrayMessage::OpenHistory,
         CMD_SETTINGS => TrayMessage::OpenSettings,
         CMD_HOTKEY_WINDOW => TrayMessage::OpenHotkeys,
         CMD_SNIPPETS => TrayMessage::OpenSnippets,
@@ -493,8 +623,82 @@ unsafe fn show_menu(hwnd: HWND) {
         CMD_STARTUP => TrayMessage::ToggleStartup,
         CMD_UPDATE => TrayMessage::CheckUpdate,
         CMD_HELP => TrayMessage::OpenHelp,
-        CMD_QUIT => TrayMessage::Quit,
+        CMD_QUIT => TrayMessage::AskQuit,
         _ => return,
     };
     let _ = tx.send(message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + seconds)
+    }
+
+    fn state(pause: Option<Pause>) -> State {
+        State {
+            remap_hotkey: "Ctrl+B".into(),
+            remap: true,
+            hotkeys: false,
+            history: true,
+            ime_indicator: false,
+            startup: false,
+            pause,
+        }
+    }
+
+    #[test]
+    fn pause_ends_after_the_chosen_length() {
+        let pause = Pause::start(PauseLength::Minutes(60), at(0));
+        assert_eq!(pause.check(at(0)), PauseCheck::Continue(pause));
+        assert_eq!(pause.check(at(3599)), PauseCheck::Continue(pause));
+        assert_eq!(pause.check(at(3600)), PauseCheck::Expired);
+        assert_eq!(pause.check(at(99_999)), PauseCheck::Expired);
+    }
+
+    #[test]
+    fn manual_pause_never_expires() {
+        let pause = Pause::start(PauseLength::Manual, at(0));
+        assert_eq!(pause.check(at(999_999)), PauseCheck::Continue(Pause::Manual));
+    }
+
+    #[test]
+    fn pause_is_not_extended_when_the_clock_goes_back() {
+        let pause = Pause::start(PauseLength::Minutes(30), at(10_000));
+        // 時計が 1 時間以上戻された。残りは、選んだ 30 分までにする。
+        assert_eq!(
+            pause.check(at(5_000)),
+            PauseCheck::Continue(Pause::start(PauseLength::Minutes(30), at(5_000)))
+        );
+    }
+
+    #[test]
+    fn resume_label_shows_the_time_left() {
+        let pause = Pause::start(PauseLength::Minutes(30), at(0));
+        assert_eq!(pause.resume_label(at(61)), "一時停止を解除（あと 29 分）(&Z)");
+        // 時刻を過ぎて、まだ解除していない間も 0 分とは出さない。
+        assert_eq!(pause.resume_label(at(1801)), "一時停止を解除（あと 1 分）(&Z)");
+        assert_eq!(Pause::Manual.resume_label(at(0)), "一時停止を解除(&Z)");
+    }
+
+    #[test]
+    fn tooltip_shows_each_feature_and_fits() {
+        // 進捗つきの、いちばん長い 1 行目でも、Windows の上限（127 文字）に収まる。
+        let title = "アタイの貼り付け v100.100.100 - 更新を取得中 100%";
+        let text = State { remap: false, history: false, ..state(None) }.tooltip(title, at(0));
+        assert!(text.encode_utf16().count() <= 127, "{}", text.encode_utf16().count());
+        assert_eq!(
+            state(None).tooltip("題", at(0)),
+            "題\n値貼り付け: ON\nキー割り当て: OFF\n履歴の記録: ON\n入力モードの表示: OFF"
+        );
+    }
+
+    #[test]
+    fn tooltip_shows_the_pause_instead_of_features() {
+        let pause = Pause::start(PauseLength::Minutes(30), at(0));
+        assert_eq!(state(Some(pause)).tooltip("題", at(0)), "題\n一時停止中（あと 30 分）");
+        assert_eq!(state(Some(Pause::Manual)).tooltip("題", at(0)), "題\n一時停止中（解除するまで）");
+    }
 }
