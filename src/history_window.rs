@@ -11,7 +11,8 @@
 //! 色は配色の設定（[`clip_history::Theme`]）に従い、画面は半透明（一覧の上で Shift+ホイールでも
 //! 変えられる）。クリックか Enter で、選んだものを貼り付ける（[`crate::actions`] が行う）。
 //! PageUp / PageDown・ホイールでページを移る。Esc か、ほかの場所をクリックすると何もせずに閉じる。
-//! 履歴は Delete で 1 件を消せる。右クリック（またはアプリケーションキー）で、定型文への登録・
+//! 履歴は Delete で 1 件を消せる（ピン留めしたものは確かめる。閉じるまでは Ctrl+Z で戻せる）。
+//! 使えるキーの一覧は F1 か、メニューの「キー操作の一覧」で出す。右クリック（またはアプリケーションキー）で、定型文への登録・
 //! 削除・定型文の編集のメニューを出す。メニューの「整えて貼り付け」では、文字（履歴の文字と
 //! 定型文）を整えてから貼り付ける（前後の空白を除く・1 行にまとめる・大文字・小文字・全角英数を
 //! 半角に。履歴そのものは変えない）。画像の行では「画像の文字を読み取って貼り付け」で、Windows の
@@ -27,8 +28,12 @@
 //! 絞り込んだ一覧の位置は、元の一覧の位置に置き換えてから消す・ピン留め・貼り付けをする。
 //!
 //! まとめて貼り付け: Space で選んでいる行に印を付ける・外す（印を付けた順番を、番号の所に色の
-//! 付いた札で出す。タブをまたいで付けられる）。印があるときは、Enter・行のクリックで、印を付けた
-//! ものを付けた順に貼り付ける（続く文字は改行でつないで 1 回で、画像はその位置で 1 枚ずつ）。
+//! 付いた札で出す。タブをまたいで付けられる）。印があるときは、Enter か見出しの「Enter: 印 3 件」の
+//! ボタンで、印を付けたものを付けた順に貼り付ける（続く文字は改行でつないで 1 回で、画像はその
+//! 位置で 1 枚ずつ）。行のクリックは、印にかかわらず、押した行だけを貼り付ける。
+//!
+//! お知らせ: 登録できなかった理由などは、一覧の下の方に重ねて数秒出す（[`show_notice`]）。一覧に
+//! 1 件も無いときは、同じ部品で、使い始め方や絞り込みのやめ方を出す。
 //!
 //! 一覧は前面（アクティブ）にしない。前面にすると、元のアプリの入力欄からカーソルが外れて
 //! 貼り付けられなくなることがあるため。キー操作はキーボードフック（[`hook_key`]）から、一覧の外の
@@ -68,7 +73,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::ImmAssociateContextEx;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, VK_APPS, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_ESCAPE, VK_F1, VK_F10, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -88,6 +93,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSW, WS_BORDER, WS_CHILD,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    MB_ICONINFORMATION, WS_CLIPSIBLINGS,
 };
 
 use crate::clip_history::{self, GateState, KeyGate, KeyRoute, Marks, MenuPosition, Palette, Theme};
@@ -101,22 +107,29 @@ const ID_HEADER: i32 = 1;
 const ID_LIST: i32 = 2;
 /// 検索の入力欄（見出しの子）。
 const ID_SEARCH: i32 = 3;
+/// お知らせ（一覧の上に重ねて出す）。
+const ID_NOTICE: i32 = 4;
 
 /// 一覧の 1 行の高さと、見出しの高さ（96 DPI 基準）。見出しは 2 段で、上の段にタブとページ、
 /// 下の段に検索の欄を置く。
-const ROW_H: i32 = 18;
-const HEADER_H: i32 = 20;
-const FILTER_H: i32 = 20;
+const ROW_H: i32 = 22;
+const HEADER_H: i32 = 22;
+const FILTER_H: i32 = 24;
 /// 番号の欄と、行数の欄の幅（96 DPI 基準）。
 const NUMBER_W: i32 = 28;
 const LINES_W: i32 = 30;
 const PAD: i32 = 4;
 /// タブの左右の余白（96 DPI 基準）。
 const TAB_PAD: i32 = 10;
+/// 検索の欄に残す幅の下限（96 DPI 基準）。
+const MIN_SEARCH_W: i32 = 56;
 /// 外枠の太さ（実際のピクセル。拡大率にかかわらず 1 ピクセル）。
 const BORDER: i32 = 1;
 /// Shift+ホイール 1 目盛りで変える不透明度（%）。
 const OPACITY_STEP: u32 = 5;
+/// お知らせの文の描き方（幅で折り返す）。
+const NOTICE_FORMAT: DRAW_TEXT_FORMAT =
+    DRAW_TEXT_FORMAT(DT_WORDBREAK.0 | DT_EDITCONTROL.0 | DT_NOPREFIX.0);
 /// 全文の吹き出しの幅の上限と高さの上限（96 DPI 基準）。
 const TIP_MAX_W: i32 = 380;
 const TIP_MAX_H: i32 = 340;
@@ -140,6 +153,9 @@ const TIMER_WATCH: usize = 1;
 const WATCH_INTERVAL_MS: u32 = 100;
 /// 前面が別のウィンドウに移ったとみなすまでの回数（一瞬だけ別のものが前面になっても閉じない）。
 const WATCH_STRIKES: u32 = 3;
+/// お知らせを消すタイマーと、出しておく時間。
+const TIMER_NOTICE: usize = 2;
+const NOTICE_MS: u32 = 5000;
 
 /// 出している一覧と吹き出しのウィンドウ（フックから見る。出していなければ 0）。
 static POPUP: AtomicIsize = AtomicIsize::new(0);
@@ -281,16 +297,27 @@ const MENU_PASTE_MARKED: usize = 10;
 const MENU_CLEAR_MARKS: usize = 11;
 const MENU_SAVE_IMAGE: usize = 12;
 const MENU_OCR: usize = 13;
+const MENU_UNDO: usize = 14;
+const MENU_KEYS: usize = 15;
+const MENU_OPACITY_UP: usize = 16;
+const MENU_OPACITY_DOWN: usize = 17;
+const MENU_TAB: usize = 18;
 /// 「整えて貼り付け」の項目（この番号に、[`text_transform::QUICK_FORMATS`] の位置を足す）。
 const MENU_FORMAT_BASE: usize = 20;
-/// ピン留めした行の左端に引く線の太さ（96 DPI 基準）。
+/// 「出す種類」の項目（この番号に、[`KINDS`] の位置を足す）。
+const MENU_KIND_BASE: usize = 40;
+/// 出す種類（メニューと見出しに出す順）。
+const KINDS: [KindFilter; 3] = [KindFilter::All, KindFilter::Text, KindFilter::Image];
+/// ピン留めした行の左端に引く線の太さと、行の文字の前に出す札の幅（96 DPI 基準）。
 const PIN_BAR_W: i32 = 3;
+const PIN_TAG_W: i32 = 28;
+const PIN_TAG: &str = "ピン";
 
 /// 画面の部品（位置と大きさは、幅と件数に合わせて [`layout`] で決める）。見出しは自分で描く
 /// ウィンドウなので、ここには一覧だけを書く。
 /// 帯（画面の下に出すとき）のカードの大きさ（96 DPI 基準）。
 const CARD_W: i32 = 200;
-const CARD_H: i32 = 132;
+const CARD_H: i32 = 136;
 /// カードのまわりのすき間と、カードの中の余白。
 const CARD_GAP: i32 = 4;
 const CARD_PAD: i32 = 6;
@@ -522,6 +549,11 @@ struct State {
     folded: Option<[Vec<String>; 2]>,
     /// まとめて貼り付けるために印を付けたもの（タブの番号, 元の一覧での位置）。付けた順。
     marks: Marks,
+    /// 一覧で消した履歴（新しいものが後ろ）。閉じるまでは元に戻せる。
+    removed: Vec<Removed>,
+    /// 出しているお知らせ（消えたら `None`）と、いま描く文（1 件も無いときの案内を含む）。
+    notice: Option<String>,
+    notice_text: String,
     page_size: usize,
     opacity: u32,
     dpi: u32,
@@ -535,6 +567,8 @@ struct State {
     keep_rect: RECT,
     /// 見出しの下の段の、出す種類の範囲（履歴のタブだけ）。
     kind_rect: RECT,
+    /// 見出しの下の段の、「Enter: 印 3 件」のボタンの範囲（印があるときだけ）。
+    marks_rect: RECT,
     /// 見出しの下の段の、検索の欄の範囲と、そこに置いた入力欄の範囲（置いていなければ空）。
     search_rect: RECT,
     edit_rect: RECT,
@@ -719,6 +753,15 @@ impl State {
     }
 }
 
+/// 一覧で消した履歴（元に戻すために覚えておく）。
+struct Removed {
+    item: Item,
+    /// 消す前の、元の一覧での位置。
+    index: usize,
+    /// 消す前に付いていた印の順番。
+    mark: Option<usize>,
+}
+
 /// 一覧の 1 行に出すもの。
 struct Row {
     /// 番号（絞り込む前の一覧での番号）。
@@ -771,7 +814,7 @@ pub unsafe fn choose(
         Layout::List => {
             // 画面の高さに収まる件数にする（低い画面で、下の行がはみ出さないように）。
             let row_h = ui::scale(ROW_H, dpi).max(1);
-            let fit = ((work_h - header_h - BORDER * 2) / row_h).max(1) as usize;
+            let fit = clip_history::rows_that_fit(work_h - header_h - BORDER * 2, row_h);
             let size = view.page_size.clamp(1, fit);
             let width = ui::scale(view.width as i32, dpi);
             (size, width, row_h, width, row_h * size as i32)
@@ -780,7 +823,7 @@ pub unsafe fn choose(
             let row_h = ui::scale(ROW_H, dpi).max(1);
             let list_h = (work_h - header_h - BORDER * 2).max(row_h);
             let width = ui::scale((view.width as i32).max(SIDE_MIN_W), dpi).min(work_w - BORDER * 2);
-            ((list_h / row_h).max(1) as usize, width, row_h, width, list_h)
+            (clip_history::rows_that_fit(list_h, row_h), width, row_h, width, list_h)
         }
         Layout::Band => {
             let list_w = (work_w - BORDER * 2).max(1);
@@ -822,6 +865,9 @@ pub unsafe fn choose(
             searching: false,
             folded: None,
             marks: Marks::default(),
+            removed: Vec::new(),
+            notice: None,
+            notice_text: String::new(),
             page_size,
             opacity: view.opacity,
             dpi,
@@ -831,6 +877,7 @@ pub unsafe fn choose(
             tab_rects: [RECT::default(); 2],
             keep_rect: RECT::default(),
             kind_rect: RECT::default(),
+            marks_rect: RECT::default(),
             search_rect: RECT::default(),
             edit_rect: RECT::default(),
             tip,
@@ -851,6 +898,7 @@ pub unsafe fn choose(
     create_header(hwnd);
     create_search_edit(control(hwnd, ID_HEADER), font);
     let list = create_list(hwnd, layout, font);
+    create_notice(hwnd);
     let _ = SetWindowPos(
         control(hwnd, ID_HEADER),
         None,
@@ -920,6 +968,7 @@ pub unsafe fn choose(
     SetTimer(hwnd, TIMER_WATCH, WATCH_INTERVAL_MS, None);
     run_loop(hwnd);
     let _ = KillTimer(hwnd, TIMER_WATCH);
+    let _ = KillTimer(hwnd, TIMER_NOTICE);
     {
         let _gate = keys();
         POPUP.store(0, Ordering::SeqCst);
@@ -957,7 +1006,8 @@ unsafe fn create_list(parent: HWND, layout: Layout, font: HFONT) -> HWND {
     };
     // LBS_OWNERDRAWFIXED | LBS_NODATA | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY
     // 枠は付けない（画面の側で 1 ピクセルの枠を描く）。
-    let mut style = WS_CHILD.0 | WS_VISIBLE.0 | 0x0010 | 0x2000 | 0x0100 | 0x0001;
+    // お知らせ（一覧の上に重ねる）の所には描かない。
+    let mut style = WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPSIBLINGS.0 | 0x0010 | 0x2000 | 0x0100 | 0x0001;
     if layout == Layout::Band {
         style |= LBS_MULTICOLUMN;
     }
@@ -1104,7 +1154,8 @@ unsafe fn run_loop(hwnd: HWND) {
             let pressed = with_state(|st| std::mem::take(&mut st.pressed_on_list)).unwrap_or(false);
             if pressed && row_at(list, msg.lParam).is_some() {
                 select_row_at(hwnd, list, msg.lParam);
-                choose_current();
+                // 印を付けたものがあっても、押した行だけを貼り付ける。
+                choose_selected();
             }
             continue;
         }
@@ -1165,6 +1216,8 @@ unsafe fn on_key(hwnd: HWND, vk: u16) -> bool {
     else {
         return false;
     };
+    // 次の操作に移ったので、出しているお知らせは消す。
+    clear_notice(hwnd);
     let current = current.map_or(-1, |c| c as isize);
     let move_to = |pos: isize| {
         if count > 0 {
@@ -1195,6 +1248,7 @@ unsafe fn on_key(hwnd: HWND, vk: u16) -> bool {
             v if v == VK_PRIOR.0 => turn_page(hwnd, -1),
             v if v == VK_NEXT.0 => turn_page(hwnd, 1),
             v if v == VK_TAB.0 => switch_tab(hwnd, tab.step(if shift { -1 } else { 1 })),
+            v if v == VK_F1.0 => show_key_help(hwnd),
             v if v == VK_APPS.0 || (v == VK_F10.0 && shift) => {
                 context_menu(hwnd, selected_row_point(hwnd), true);
             }
@@ -1237,6 +1291,9 @@ unsafe fn on_key(hwnd: HWND, vk: u16) -> bool {
         v if v == vk_tab_prev => switch_tab(hwnd, tab.step(-1)),
         v if v == vk_tab_next => switch_tab(hwnd, tab.step(1)),
         v if v == VK_DELETE.0 => remove_current(hwnd),
+        // Ctrl+Z で、消した履歴を元に戻す。
+        v if v == u16::from(b'Z') && ctrl => undo_remove(hwnd),
+        v if v == VK_F1.0 => show_key_help(hwnd),
         v if v == VK_APPS.0 || (v == VK_F10.0 && shift) => {
             context_menu(hwnd, selected_row_point(hwnd), true);
         }
@@ -1346,45 +1403,114 @@ unsafe fn save_selected_image(hwnd: HWND) {
     match clip_image_store::save_png(id, &path) {
         Ok((width, height)) => {
             log::info!("画像の履歴: 画像を保存しました（{width}×{height}）: {}", path.display());
-            ime_indicator::notify("保存");
+            show_notice(hwnd, "画像を保存しました。");
         }
         Err(e) => {
             log::warn!("画像の履歴: 画像を保存できませんでした: {e}（{}）", path.display());
-            ime_indicator::notify("失敗");
+            show_notice(hwnd, &format!("画像を保存できませんでした。\n{e}"));
         }
     }
 }
 
-/// 選んでいる履歴を 1 件消す（定型文は定型文の画面で消す）。
+/// 選んでいる履歴を 1 件消す（定型文は定型文の画面で消す）。ピン留めしたものは確かめてから消す。
+/// 消したものは、一覧を閉じるまで [`undo_remove`] で元に戻せる。
 unsafe fn remove_current(hwnd: HWND) {
+    let Some((actual, pinned)) = with_state(|st| {
+        let actual = st.selected().and_then(|pos| st.actual(pos))?;
+        let item = st.history.get(actual).filter(|_| st.tab == Tab::History)?;
+        Some((actual, item.pinned()))
+    })
+    .flatten() else {
+        return;
+    };
+    if pinned
+        && !with_dialog(hwnd, || {
+            ui::ask_danger(hwnd, "ピン留めした履歴です。削除しますか？")
+        })
+    {
+        return;
+    }
     let removed = with_state(|st| {
-        let pos = st.selected()?;
-        let actual = st.actual(pos)?;
-        if st.tab != Tab::History || actual >= st.history.len() {
+        // 確かめている間に、閉じることになっていたら消さない。
+        if st.done || actual >= st.history.len() {
             return None;
         }
-        match st.history.remove(actual) {
-            Item::Text { text, .. } => st.outcome.removed.push(text),
+        let pos = st.selected()?;
+        let item = st.history.remove(actual);
+        match &item {
+            Item::Text { text, .. } => st.outcome.removed.push(text.clone()),
             Item::Image(entry) => st.outcome.removed_images.push(entry.id),
         }
         if let Some(folded) = st.folded.as_mut() {
             folded[0].remove(actual);
         }
-        st.marks.removed(Tab::History.index(), actual);
+        let list = Tab::History.index();
+        let mark = st.marks.order(list, actual);
+        st.marks.removed(list, actual);
+        st.removed.push(Removed {
+            item,
+            index: actual,
+            mark,
+        });
         st.rebuild();
         let count = st.len();
         let selected = (count > 0).then(|| pos.min(count - 1));
         st.set_place(selected, selected.map_or(0, |s| s / st.page_size));
-        Some(())
+        Some(st.searching)
     })
     .flatten();
-    if removed.is_some() {
+    if let Some(searching) = removed {
         show_page(hwnd);
+        // 検索の欄に入力している間の Ctrl+Z は、入力欄の文字を戻すのに使う。
+        show_notice(
+            hwnd,
+            if searching {
+                "削除しました。右クリックのメニューから、元に戻せます。"
+            } else {
+                "削除しました。Ctrl+Z で元に戻せます。"
+            },
+        );
     }
 }
 
-/// 選んでいる履歴を定型文に登録する。登録できないとき（すでに同じ本文がある・長すぎる・
-/// 件数の上限）は、その理由を画面に短く出す。
+/// 最後に消した履歴を元の位置に戻し、それを選ぶ（一覧を閉じるまでの間だけ。実際に消すのは
+/// 閉じたあとなので、消すものの記録から除けばよい）。
+unsafe fn undo_remove(hwnd: HWND) {
+    let restored = with_state(|st| {
+        let Removed { item, index, mark } = st.removed.pop()?;
+        match &item {
+            // 後ろから探す（同じ文字を、戻してからもう一度消していることがあるため）。
+            Item::Text { text, .. } => {
+                if let Some(i) = st.outcome.removed.iter().rposition(|t| t == text) {
+                    st.outcome.removed.remove(i);
+                }
+            }
+            Item::Image(entry) => st.outcome.removed_images.retain(|id| *id != entry.id),
+        }
+        let index = index.min(st.history.len());
+        if let Some(folded) = st.folded.as_mut() {
+            folded[0].insert(index, clip_history::fold_case(&clip_images::search_text(&item)));
+        }
+        st.history.insert(index, item);
+        st.marks.restored(Tab::History.index(), index, mark);
+        // 定型文のタブの選んでいる位置は変えず、履歴のタブで、戻したものを選ぶ。
+        let snippet = st.places[Tab::Snippets.index()].0;
+        let snippet = snippet.and_then(|p| st.visible[Tab::Snippets.index()].get(p).copied());
+        st.tab = Tab::History;
+        st.rebuild();
+        st.restore_places([Some(index), snippet]);
+        Some(())
+    })
+    .flatten();
+    if restored.is_some() {
+        show_page(hwnd);
+        show_notice(hwnd, "削除した履歴を、元に戻しました。");
+    } else {
+        show_notice(hwnd, "元に戻せる削除はありません。");
+    }
+}
+
+/// 選んでいる履歴を定型文に登録する。結果（登録できないときは、その理由）は一覧の中に出す。
 unsafe fn register_current(hwnd: HWND) {
     let result = with_state(|st| {
         if st.tab != Tab::History {
@@ -1394,14 +1520,18 @@ unsafe fn register_current(hwnd: HWND) {
         // 定型文は貼り付けるときに {date} などを置き換えるので、履歴の文字にある { } は、
         // そのまま貼り付けられるよう {{ }} にして登録する。
         let escaped = text.replace('{', "{{").replace('}', "}}");
-        let Ok(snippet) = snippets::make("", &escaped) else {
-            return Some(Err("長すぎ"));
+        let snippet = match snippets::make("", &escaped) {
+            Ok(snippet) => snippet,
+            Err(e) => return Some(Err(format!("定型文に登録できません。\n{e}。"))),
         };
         if st.snippets.iter().any(|s| s.text == snippet.text) {
-            return Some(Err("登録済み"));
+            return Some(Err("同じ内容の定型文が、すでに登録されています。".to_string()));
         }
         if st.snippets.len() >= snippets::MAX_SNIPPETS {
-            return Some(Err("上限"));
+            return Some(Err(format!(
+                "定型文に登録できません。\n定型文は {} 件までです。",
+                snippets::MAX_SNIPPETS
+            )));
         }
         st.outcome.registered.push(snippet.text.clone());
         if let Some(folded) = st.folded.as_mut() {
@@ -1414,12 +1544,10 @@ unsafe fn register_current(hwnd: HWND) {
     .flatten();
     match result {
         Some(Ok(())) => {
-            crate::ime_indicator::notify("登録");
             show_page(hwnd);
+            show_notice(hwnd, "定型文に登録しました。");
         }
-        Some(Err(reason)) => {
-            crate::ime_indicator::notify(reason);
-        }
+        Some(Err(reason)) => show_notice(hwnd, &reason),
         None => {}
     }
 }
@@ -1484,17 +1612,124 @@ unsafe fn clear_marks(hwnd: HWND) {
 
 /// 履歴のタブで出す種類を切り替える（すべて → 文字だけ → 画像だけ）。定型文のタブでは何もしない。
 unsafe fn cycle_kind(hwnd: HWND) {
+    if let Some(kind) = with_state(|st| st.kind.next()) {
+        set_kind(hwnd, kind);
+    }
+}
+
+/// 履歴のタブで出す種類を決める。定型文のタブでは何もしない。
+unsafe fn set_kind(hwnd: HWND, kind: KindFilter) {
     let changed = with_state(|st| {
-        if st.tab != Tab::History {
+        if st.tab != Tab::History || st.kind == kind {
             return false;
         }
-        st.kind = st.kind.next();
+        st.kind = kind;
         st.refilter();
         true
     });
     if changed == Some(true) {
         show_page(hwnd);
     }
+}
+
+/// 一覧で使えるキーの説明を出す。
+unsafe fn show_key_help(hwnd: HWND) {
+    let band = with_state(|st| st.layout) == Some(Layout::Band);
+    with_dialog(hwnd, || {
+        ui::show_message(hwnd, &clip_history::key_help(band), MB_ICONINFORMATION);
+    });
+}
+
+/// 一覧を前面にして、確かめる画面などを出す。閉じたら、元のウィンドウ（検索しているときは
+/// 入力欄）に戻す。メニューを出している間と同じく、キーとクリックはその画面にそのまま届ける。
+unsafe fn with_dialog<R>(hwnd: HWND, show: impl FnOnce() -> R) -> R {
+    let target = with_state(|st| st.target).unwrap_or_default();
+    MENU_OPEN.store(true, Ordering::SeqCst);
+    bring_to_front(hwnd, target);
+    let result = show();
+    if with_state(|st| st.searching).unwrap_or(false) {
+        let _ = SetFocus(search_edit(hwnd));
+    } else if !target.is_invalid() && GetForegroundWindow() == hwnd {
+        let _ = SetForegroundWindow(target);
+    }
+    with_state(|st| st.away = 0);
+    MENU_OPEN.store(false, Ordering::SeqCst);
+    result
+}
+
+/// お知らせを、一覧の下の方に重ねて数秒出す（次のキー操作か、お知らせのクリックでも消える）。
+unsafe fn show_notice(hwnd: HWND, text: &str) {
+    with_state(|st| st.notice = Some(text.to_string()));
+    SetTimer(hwnd, TIMER_NOTICE, NOTICE_MS, None);
+    update_notice(hwnd);
+}
+
+/// 出しているお知らせを消す（1 件も無いときの案内は残す）。
+unsafe fn clear_notice(hwnd: HWND) {
+    if with_state(|st| st.notice.take()).flatten().is_some() {
+        let _ = KillTimer(hwnd, TIMER_NOTICE);
+        update_notice(hwnd);
+    }
+}
+
+/// お知らせの場所と文を決め直す。お知らせがあれば一覧の下の方に、無くて一覧に 1 件も出て
+/// いなければ、一覧の全体に案内を出す。どちらでもなければ隠す。
+unsafe fn update_notice(hwnd: HWND) {
+    let notice = control(hwnd, ID_NOTICE);
+    if notice.is_invalid() {
+        return;
+    }
+    let Some((text, whole, font, dpi)) = with_state(|st| {
+        let (text, whole) = match &st.notice {
+            Some(text) => (text.clone(), false),
+            None if st.len() == 0 => {
+                let searching = !clip_history::query_terms(&st.query).is_empty();
+                let kind_only = st.kind != KindFilter::All;
+                let snippets = st.tab == Tab::Snippets;
+                (clip_history::empty_message(snippets, searching, kind_only).to_string(), true)
+            }
+            None => (String::new(), false),
+        };
+        st.notice_text = text.clone();
+        (text, whole, st.font, st.dpi)
+    }) else {
+        return;
+    };
+    if text.is_empty() {
+        let _ = ShowWindow(notice, SW_HIDE);
+        return;
+    }
+    let mut list = RECT::default();
+    let _ = GetClientRect(control(hwnd, ID_LIST), &mut list);
+    let (width, full) = (list.right - list.left, list.bottom - list.top);
+    let height = if whole {
+        full
+    } else {
+        let pad = ui::scale(TIP_PAD, dpi);
+        let mut calc = RECT {
+            right: (width - pad * 2).max(1),
+            ..Default::default()
+        };
+        let hdc = GetDC(notice);
+        let old = SelectObject(hdc, font);
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(hdc, &mut units, &mut calc, DT_CALCRECT | NOTICE_FORMAT);
+        SelectObject(hdc, old);
+        ReleaseDC(notice, hdc);
+        (calc.bottom - calc.top + pad * 2).min(full)
+    };
+    // 一覧は見出しのすぐ下にある（見出しの高さは [`choose`] と同じ計算）。
+    let top = BORDER + ui::scale(HEADER_H + FILTER_H, dpi) + full - height;
+    let _ = SetWindowPos(
+        notice,
+        HWND_TOP,
+        BORDER,
+        top,
+        width,
+        height,
+        SWP_SHOWWINDOW | SWP_NOACTIVATE,
+    );
+    let _ = InvalidateRect(notice, None, true);
 }
 
 /// 検索の入力欄。
@@ -1527,7 +1762,7 @@ unsafe fn enter_search(hwnd: HWND) {
         if !bring_to_front(hwnd, target) {
             log::debug!("クリップボードの履歴: 検索のために一覧を前面にできませんでした");
             leave_search(hwnd, false);
-            ime_indicator::notify("不可");
+            show_notice(hwnd, "検索の欄に入力できませんでした。\n元のアプリをクリックしてから、もう一度お試しください。");
             return;
         }
     }
@@ -1633,20 +1868,26 @@ unsafe fn context_menu(hwnd: HWND, point: POINT, on_row: bool) {
         let is_text = st.selected().and_then(|p| st.full_text(p)).is_some();
         (
             (st.tab, on_row && st.selected().is_some(), pinned, is_image, st.keep_open),
-            (marked, !st.marks.is_empty(), is_text),
+            (marked, st.marks.len(), is_text),
+            (st.kind, !st.removed.is_empty()),
         )
     });
-    let Some(((tab, has_row, pinned, is_image, keep_open), (marked, any_marks, is_text))) = state
+    let Some((
+        (tab, has_row, pinned, is_image, keep_open),
+        (marked, marks, is_text),
+        (kind, can_undo),
+    )) = state
     else {
         return;
     };
+    let any_marks = marks > 0;
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
     let row_flag = if has_row { MF_STRING } else { MF_STRING | MF_GRAYED };
     // 印を付けたものがあるときは、Enter でそれらをまとめて貼り付ける。
     let paste_label = if any_marks {
-        w!("貼り付け(&V)")
+        w!("この行だけ貼り付け(&V)\tクリック")
     } else {
         w!("貼り付け(&V)\tEnter")
     };
@@ -1664,15 +1905,19 @@ unsafe fn context_menu(hwnd: HWND, point: POINT, on_row: bool) {
         menu,
         marks_flag,
         MENU_PASTE_MARKED,
-        w!("選んだものをまとめて貼り付け(&M)\tEnter"),
+        &if any_marks {
+            HSTRING::from(format!("印を付けた {marks} 件をまとめて貼り付け(&M)\tEnter"))
+        } else {
+            HSTRING::from("印を付けたものをまとめて貼り付け(&M)")
+        },
     );
     let mark_label = if marked {
-        w!("まとめて貼り付けから外す(&A)\tSpace")
+        w!("印を外す(&A)\tSpace")
     } else {
-        w!("まとめて貼り付けに加える(&A)\tSpace")
+        w!("印を付ける(&A)\tSpace")
     };
     let _ = AppendMenuW(menu, row_flag, MENU_MARK, mark_label);
-    let _ = AppendMenuW(menu, marks_flag, MENU_CLEAR_MARKS, w!("選択をすべて外す(&U)"));
+    let _ = AppendMenuW(menu, marks_flag, MENU_CLEAR_MARKS, w!("印をすべて外す(&U)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     if tab != Tab::Snippets {
         let pin_label = if pinned {
@@ -1692,14 +1937,39 @@ unsafe fn context_menu(hwnd: HWND, point: POINT, on_row: bool) {
             MENU_OCR,
             w!("画像の文字を読み取って貼り付け(&R)"),
         );
-        let _ = AppendMenuW(menu, image_flag, MENU_SAVE_IMAGE, w!("画像をファイルに保存...(&S)"));
+        let _ = AppendMenuW(menu, image_flag, MENU_SAVE_IMAGE, w!("画像をファイルに保存(&S)..."));
         let _ = AppendMenuW(menu, row_flag, MENU_DELETE, w!("この履歴を削除(&D)\tDelete"));
     }
+    let undo_flag = if can_undo { MF_STRING } else { MF_STRING | MF_GRAYED };
+    let _ = AppendMenuW(menu, undo_flag, MENU_UNDO, w!("削除を元に戻す(&Z)\tCtrl+Z"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, MF_STRING, MENU_SEARCH, w!("検索(&Q)\tCtrl+F"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_SEARCH, w!("検索(&Q)\tCtrl+F、/"));
+    if tab == Tab::History {
+        if let Ok(kinds) = CreatePopupMenu() {
+            for (i, this) in KINDS.iter().enumerate() {
+                let flag = if *this == kind { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(kinds, flag, MENU_KIND_BASE + i, &HSTRING::from(this.label()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, kinds.0 as usize, w!("出す種類(&N)\tF"));
+        }
+    }
+    let tab_label = match tab {
+        Tab::History => w!("定型文に切り替え(&B)\tTab"),
+        Tab::Snippets => w!("履歴に切り替え(&B)\tTab"),
+    };
+    let _ = AppendMenuW(menu, MF_STRING, MENU_TAB, tab_label);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let keep_flag = if keep_open { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, keep_flag, MENU_KEEP, w!("貼り付けても出したままにする(&K)\tK"));
-    let _ = AppendMenuW(menu, MF_STRING, MENU_EDIT_SNIPPETS, w!("定型文の編集...(&E)"));
+    if let Ok(opacity) = CreatePopupMenu() {
+        let up = w!("濃くする(&D)\tShift+ホイールを奥へ");
+        let down = w!("薄くする(&L)\tShift+ホイールを手前へ");
+        let _ = AppendMenuW(opacity, MF_STRING, MENU_OPACITY_UP, up);
+        let _ = AppendMenuW(opacity, MF_STRING, MENU_OPACITY_DOWN, down);
+        let _ = AppendMenuW(menu, MF_POPUP, opacity.0 as usize, w!("画面の濃さ(&O)"));
+    }
+    let _ = AppendMenuW(menu, MF_STRING, MENU_EDIT_SNIPPETS, w!("定型文の編集(&E)..."));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_KEYS, w!("キー操作の一覧(&H)\tF1"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, w!("閉じる(&C)\tEsc"));
     // メニューは、出したウィンドウが前面でないと、キーで選べず、外を押しても閉じない。メニューを
     // 出している間だけ一覧を前面にし、閉じたら元のウィンドウに戻す。
@@ -1739,6 +2009,14 @@ unsafe fn context_menu(hwnd: HWND, point: POINT, on_row: bool) {
         MENU_SEARCH => enter_search(hwnd),
         MENU_PASTE => choose_selected(),
         MENU_PASTE_MARKED => choose_current(),
+        MENU_UNDO => undo_remove(hwnd),
+        MENU_KEYS => show_key_help(hwnd),
+        MENU_OPACITY_UP => change_opacity(hwnd, true),
+        MENU_OPACITY_DOWN => change_opacity(hwnd, false),
+        MENU_TAB => switch_tab(hwnd, tab.step(1)),
+        n if (MENU_KIND_BASE..MENU_KIND_BASE + KINDS.len()).contains(&n) => {
+            set_kind(hwnd, KINDS[n - MENU_KIND_BASE]);
+        }
         MENU_MARK => toggle_mark_current(hwnd),
         MENU_CLEAR_MARKS => clear_marks(hwnd),
         MENU_OCR => choose_ocr(),
@@ -1811,6 +2089,7 @@ unsafe fn show_page(hwnd: HWND) {
     SendMessageW(list, LB_SETCURSEL, WPARAM(row.map_or(usize::MAX, |r| r)), LPARAM(0));
     let _ = InvalidateRect(list, None, true);
     let _ = InvalidateRect(control(hwnd, ID_HEADER), None, true);
+    update_notice(hwnd);
     update_tip(hwnd);
 }
 
@@ -1830,15 +2109,15 @@ unsafe fn control(hwnd: HWND, id: i32) -> HWND {
     GetDlgItem(hwnd, id).unwrap_or_default()
 }
 
-/// 1 行の中の、文字を書く範囲（番号と行数の欄を除いたところ）。
-fn text_rect(rect: &RECT, lines: usize, dpi: u32) -> RECT {
+/// 1 行の中の、文字を書く範囲（番号・ピン留めの札・行数の欄を除いたところ）。
+fn text_rect(rect: &RECT, lines: usize, pinned: bool, dpi: u32) -> RECT {
     let right = if lines > 1 {
         rect.right - ui::scale(LINES_W + PAD, dpi)
     } else {
         rect.right - ui::scale(PAD, dpi)
     };
     RECT {
-        left: rect.left + ui::scale(NUMBER_W + PAD * 2, dpi),
+        left: rect.left + ui::scale(NUMBER_W + PAD * 2 + if pinned { PIN_TAG_W } else { 0 }, dpi),
         right,
         ..*rect
     }
@@ -1915,7 +2194,10 @@ unsafe fn draw_row(item: &DRAWITEMSTRUCT) {
         draw_line(hdc, &format!("{lines}行"), &mut lines_rect, DT_RIGHT);
     }
     SetTextColor(hdc, COLORREF(main));
-    let mut body = text_rect(&rect, lines, dpi);
+    let mut body = text_rect(&rect, lines, pinned, dpi);
+    if pinned {
+        draw_pin_tag(hdc, body.left, rect, main, background, dpi);
+    }
     draw_line(hdc, &text, &mut body, DT_LEFT | DT_END_ELLIPSIS);
     SelectObject(hdc, old_font);
 }
@@ -2007,6 +2289,12 @@ unsafe fn draw_card(hdc: HDC, rect: RECT, row: usize, selected: bool) {
         head.left = badge.right + ui::scale(PAD, dpi);
         SetTextColor(hdc, COLORREF(sub));
     }
+    if pinned {
+        head.left += ui::scale(PIN_TAG_W, dpi);
+        let back = if selected { colors.sel_back } else { colors.alt };
+        draw_pin_tag(hdc, head.left, head, main, back, dpi);
+        SetTextColor(hdc, COLORREF(sub));
+    }
     draw_line(hdc, &label, &mut head, DT_LEFT | DT_END_ELLIPSIS);
     let mut inner = RECT {
         left: card.left + pad,
@@ -2061,6 +2349,45 @@ unsafe fn draw_mark(hdc: HDC, rect: RECT, order: usize, colors: Palette, selecte
     SetTextColor(hdc, COLORREF(text));
     let mut text_rect = badge;
     draw_line(hdc, &order.to_string(), &mut text_rect, DT_CENTER);
+}
+
+/// ピン留めしたものの札（枠で囲んだ「ピン」）を、`right` のすぐ左に描く。
+unsafe fn draw_pin_tag(hdc: HDC, right: i32, row: RECT, color: u32, back: u32, dpi: u32) {
+    let inset = ui::scale(3, dpi);
+    let mut tag = RECT {
+        left: right - ui::scale(PIN_TAG_W, dpi),
+        top: row.top + inset,
+        right: right - ui::scale(PAD, dpi),
+        bottom: row.bottom - inset,
+    };
+    draw_frame(hdc, tag, color, back);
+    SetTextColor(hdc, COLORREF(color));
+    draw_line(hdc, PIN_TAG, &mut tag, DT_CENTER);
+}
+
+/// `border` の色の 1 ピクセルの枠で囲み、中を `back` で塗る。
+unsafe fn draw_frame(hdc: HDC, rect: RECT, border: u32, back: u32) {
+    fill(hdc, &rect, border);
+    let inner = RECT {
+        left: rect.left + 1,
+        top: rect.top + 1,
+        right: rect.right - 1,
+        bottom: rect.bottom - 1,
+    };
+    fill(hdc, &inner, back);
+}
+
+/// 見出しのボタン（押すと切り替わるもの）を描く。`on` のときは、選んだ行と同じ色で塗る。
+unsafe fn draw_button(hdc: HDC, rect: RECT, text: &str, on: bool, colors: Palette) {
+    let (border, back, color) = if on {
+        (colors.sel_back, colors.sel_back, colors.sel_text)
+    } else {
+        (colors.border, colors.back, colors.text)
+    };
+    draw_frame(hdc, rect, border, back);
+    SetTextColor(hdc, COLORREF(color));
+    let mut text_rect = rect;
+    draw_line(hdc, text, &mut text_rect, DT_CENTER);
 }
 
 unsafe fn fill(hdc: HDC, rect: &RECT, color: u32) {
@@ -2140,33 +2467,23 @@ unsafe fn paint_header(hwnd: HWND) {
             draw_line(hdc, name, &mut tab_rect, DT_CENTER);
             left = tab_rect.right;
         }
-        // ページ（右寄せ）と、その左の「出したまま」（押すと切り替わる。ON のときは目立たせる）。
-        let right = rect.right - ui::scale(PAD + 2, dpi);
+        // ページ（右寄せ）と、その左の「出したまま」のボタン（押すと切り替わる）。
+        let right = rect.right - ui::scale(PAD, dpi);
+        let gap = ui::scale(PAD, dpi);
+        let inset = ui::scale(2, dpi);
         let keep_name = "出したまま";
-        let keep_w = text_width(hdc, keep_name) + pad;
-        let page_left = (right - text_width(hdc, &label) - pad).max(left);
+        let page_left = (right - text_width(hdc, &label) - gap).max(left);
         let mut keep_rect = RECT {
-            left: page_left - keep_w,
+            left: page_left - text_width(hdc, keep_name) - ui::scale(PAD * 2, dpi),
+            top: rect.top + inset,
             right: page_left,
-            ..rect
+            bottom: rect.bottom - inset,
         };
-        // 幅が足りないときは「出したまま」を出さない（タブに重ねない）。
+        // 幅が足りないときは「出したまま」を出さない（タブに重ねない。メニューと K キーで使える）。
         if keep_rect.left < left {
             keep_rect = RECT::default();
         } else {
-            if keep_open {
-                fill(hdc, &keep_rect, colors.back);
-                let bar = RECT {
-                    top: keep_rect.bottom - ui::scale(2, dpi),
-                    ..keep_rect
-                };
-                fill(hdc, &bar, colors.sel_back);
-                SetTextColor(hdc, COLORREF(colors.text));
-            } else {
-                SetTextColor(hdc, COLORREF(blend(colors.header_text, colors.header_back, 55)));
-            }
-            let mut text_rect = keep_rect;
-            draw_line(hdc, keep_name, &mut text_rect, DT_CENTER);
+            draw_button(hdc, keep_rect, keep_name, keep_open, colors);
         }
         with_state(|st| {
             st.tab_rects = rects;
@@ -2200,54 +2517,51 @@ unsafe fn paint_filter_row(hdc: HDC, row: RECT, colors: Palette, dpi: u32) -> bo
     };
     let pad = ui::scale(PAD, dpi);
     let inset = ui::scale(2, dpi);
-    // 履歴のタブでは、左に出す種類（押すと切り替わる。絞り込んでいるときは目立たせる）。
+    // 履歴のタブでは、左に出す種類のボタン（押すと切り替わる。絞り込んでいるときは目立たせる）。
     let mut kind_rect = RECT::default();
     let mut left = row.left;
+    let (top, bottom) = (row.top + inset / 2, row.bottom - inset);
     if tab == Tab::History {
-        let widest = [KindFilter::All, KindFilter::Text, KindFilter::Image]
-            .iter()
-            .map(|k| text_width(hdc, k.label()))
-            .max()
-            .unwrap_or(0);
+        let widest = KINDS.iter().map(|k| text_width(hdc, k.label())).max().unwrap_or(0);
         kind_rect = RECT {
-            left: row.left,
-            right: row.left + widest + ui::scale(TAB_PAD, dpi) * 2,
-            ..row
+            left: row.left + pad,
+            top,
+            right: row.left + pad + widest + pad * 2,
+            bottom,
         };
-        if kind != KindFilter::All {
-            fill(hdc, &kind_rect, colors.back);
-            let bar = RECT {
-                top: kind_rect.bottom - ui::scale(2, dpi),
-                ..kind_rect
-            };
-            fill(hdc, &bar, colors.sel_back);
-            SetTextColor(hdc, COLORREF(colors.text));
-        } else {
-            SetTextColor(hdc, COLORREF(colors.header_text));
-        }
-        let mut text_rect = kind_rect;
-        draw_line(hdc, kind.label(), &mut text_rect, DT_CENTER);
+        draw_button(hdc, kind_rect, kind.label(), kind != KindFilter::All, colors);
         left = kind_rect.right;
     }
-    with_state(|st| st.kind_rect = kind_rect);
-    // 印を付けたものがあれば、右にその件数を出す。
+    // 印を付けたものがあれば、右に、Enter で貼り付ける件数のボタンを出す（押しても貼り付ける）。
     let mut right = row.right - pad;
+    let mut marks_rect = RECT::default();
     if marks > 0 {
-        let label = format!("選択 {marks}");
-        let mut marks_rect = RECT {
-            left: (right - text_width(hdc, &label)).max(left),
-            right,
-            ..row
+        // 検索の欄が狭くなりすぎるときは、短くする。
+        let room = right - left - ui::scale(MIN_SEARCH_W, dpi) - pad * 4;
+        let long = format!("Enter: 印 {marks} 件");
+        let label = if text_width(hdc, &long) <= room {
+            long
+        } else {
+            format!("印 {marks}")
         };
+        marks_rect = RECT {
+            left: (right - text_width(hdc, &label) - pad * 2).max(left),
+            top,
+            right,
+            bottom,
+        };
+        draw_button(hdc, marks_rect, &label, true, colors);
         right = marks_rect.left - pad;
-        SetTextColor(hdc, COLORREF(colors.header_text));
-        draw_line(hdc, &label, &mut marks_rect, DT_RIGHT);
     }
+    with_state(|st| {
+        st.kind_rect = kind_rect;
+        st.marks_rect = marks_rect;
+    });
     let search = RECT {
         left: left + pad,
-        top: row.top + inset / 2,
+        top,
         right: right.max(left + pad),
-        bottom: row.bottom - inset,
+        bottom,
     };
     // 入力欄のような枠（入力しているときは、選んだ行と同じ色の枠にする）。
     fill(hdc, &search, if searching { colors.sel_back } else { colors.border });
@@ -2293,10 +2607,10 @@ unsafe fn update_tip(hwnd: HWND) {
         let pos = selected?;
         let image = st.thumb_at(pos);
         let info = st.row(pos)?;
-        Some((st.full_text(pos), image, info.shown, info.lines))
+        Some((st.full_text(pos), image, info.shown, info.lines, info.pinned))
     })
     .flatten();
-    let (Some(row), Some((full, image, shown, lines))) = (row, content) else {
+    let (Some(row), Some((full, image, shown, lines, pinned))) = (row, content) else {
         let _ = ShowWindow(tip, SW_HIDE);
         return;
     };
@@ -2326,7 +2640,7 @@ unsafe fn update_tip(hwnd: HWND) {
             lines <= 5 && full.chars().count() <= 120
         } else {
             // 一覧の行の、文字を書く幅に収まるか。
-            let available = text_rect(&item_rect, lines, dpi);
+            let available = text_rect(&item_rect, lines, pinned, dpi);
             let hdc = GetDC(list);
             let old = SelectObject(hdc, font);
             let shown_width = text_width(hdc, &shown);
@@ -2446,6 +2760,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_NOTICE => {
+            clear_notice(hwnd);
+            LRESULT(0)
+        }
         WM_CLOSE => {
             finish(None);
             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
@@ -2472,9 +2790,10 @@ unsafe extern "system" fn header_proc(
             let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
             let hit = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-            let (rects, keep, kind, search) =
-                with_state(|st| (st.tab_rects, st.keep_rect, st.kind_rect, st.search_rect))
-                    .unwrap_or_default();
+            let (rects, keep, kind, marks, search) = with_state(|st| {
+                (st.tab_rects, st.keep_rect, st.kind_rect, st.marks_rect, st.search_rect)
+            })
+            .unwrap_or_default();
             let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd).unwrap_or_default();
             if let Some(i) = rects.iter().position(hit) {
                 switch_tab(parent, Tab::from_index(i));
@@ -2482,6 +2801,8 @@ unsafe extern "system" fn header_proc(
                 toggle_keep_open(parent);
             } else if hit(&kind) {
                 cycle_kind(parent);
+            } else if hit(&marks) {
+                choose_current();
             } else if hit(&search) {
                 enter_search(parent);
             }
@@ -2507,6 +2828,60 @@ unsafe extern "system" fn header_proc(
             SetTextColor(hdc, COLORREF(colors.text));
             SetBkColor(hdc, COLORREF(colors.back));
             LRESULT(brush.0 as isize)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// お知らせのプロシージャ（描くだけ。押したら消す）。
+unsafe extern "system" fn notice_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rect);
+            if let Some((text, passing, font, dpi, colors)) = with_state(|st| {
+                (st.notice_text.clone(), st.notice.is_some(), st.font, st.dpi, st.colors)
+            }) {
+                // お知らせは吹き出しと同じ色、1 件も無いときの案内は一覧と同じ色にする。
+                let (back, color) = if passing {
+                    (colors.tip_back, colors.tip_text)
+                } else {
+                    (colors.back, colors.text)
+                };
+                fill(hdc, &rect, back);
+                if passing {
+                    let line = RECT { bottom: rect.top + 1, ..rect };
+                    fill(hdc, &line, colors.border);
+                }
+                let pad = ui::scale(TIP_PAD, dpi);
+                let mut inner = RECT {
+                    left: rect.left + pad,
+                    top: rect.top + pad,
+                    right: rect.right - pad,
+                    bottom: rect.bottom - pad,
+                };
+                let old = SelectObject(hdc, font);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(color));
+                let mut units: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(hdc, &mut units, &mut inner, NOTICE_FORMAT);
+                SelectObject(hdc, old);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_LBUTTONDOWN => {
+            let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd).unwrap_or_default();
+            clear_notice(parent);
+            LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -2622,6 +2997,36 @@ unsafe fn create_header(parent: HWND) {
         0,
         parent,
         HMENU(ID_HEADER as isize as *mut core::ffi::c_void),
+        instance,
+        None,
+    );
+}
+
+/// お知らせ（一覧の上に重ねる。出すまで隠しておく）を作る。
+unsafe fn create_notice(parent: HWND) {
+    let Ok(instance) = GetModuleHandleW(None) else {
+        return;
+    };
+    let class_name = w!("AtaiPasteHistoryNotice");
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(notice_proc),
+        hInstance: instance.into(),
+        lpszClassName: class_name,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        ..Default::default()
+    };
+    RegisterClassW(&class);
+    let _ = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        class_name,
+        w!(""),
+        WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0),
+        0,
+        0,
+        0,
+        0,
+        parent,
+        HMENU(ID_NOTICE as isize as *mut core::ffi::c_void),
         instance,
         None,
     );
