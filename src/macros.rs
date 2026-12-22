@@ -2335,6 +2335,149 @@ pub fn move_step(steps: &mut [MacroStepSetting], index: usize, up: bool) -> Opti
     Some(to)
 }
 
+/// `index` の手順の種類を変える（内容は新しい種類の初期値にする）。くり返しの印は組が崩れるので、
+/// 変える前も変えた後も対象にしない。変えたら真。
+pub fn change_kind(steps: &mut [MacroStepSetting], index: usize, kind: &str) -> bool {
+    let Some(step) = steps.get_mut(index) else {
+        return false;
+    };
+    let old = step_kind(step);
+    if old == kind || is_loop_kind(&old) || is_loop_kind(kind) {
+        return false;
+    }
+    *step = default_step(kind);
+    true
+}
+
+/// くり返しの印（「ここから」「ここまで」）か。
+pub fn is_loop_kind(kind: &str) -> bool {
+    matches!(kind, "loop_start" | "loop_end")
+}
+
+/// 「元に戻す」で戻れる回数。
+const MAX_UNDO: usize = 50;
+
+/// 「元に戻す」のための、変える前の手順と、そのとき選んでいた位置の控え。
+#[derive(Debug, Default)]
+pub struct History {
+    entries: Vec<(Vec<MacroStepSetting>, Option<usize>)>,
+    /// 続けて書き換えている手順の位置（1 文字ごとではなく、まとめて 1 回で戻す）。
+    editing: Option<usize>,
+}
+
+impl History {
+    /// 追加・削除・移動などをした。`before` は変える前の手順。
+    pub fn record(&mut self, before: Vec<MacroStepSetting>, select: Option<usize>) {
+        self.editing = None;
+        self.entries.push((before, select));
+        if self.entries.len() > MAX_UNDO {
+            self.entries.remove(0);
+        }
+    }
+
+    /// `index` の手順の内容を書き換える前に呼ぶ。同じ手順を続けて書き換えている間は、
+    /// はじめの 1 回だけ控える。
+    pub fn before_edit(&mut self, steps: &[MacroStepSetting], index: usize) {
+        if self.editing != Some(index) {
+            self.record(steps.to_vec(), Some(index));
+            self.editing = Some(index);
+        }
+    }
+
+    /// 選んでいる手順が変わった（次の書き換えは、別の 1 回として控える）。
+    pub fn end_edit(&mut self) {
+        self.editing = None;
+    }
+
+    /// 1 つ前の手順と、選ぶ位置を取り出す。
+    pub fn undo(&mut self) -> Option<(Vec<MacroStepSetting>, Option<usize>)> {
+        self.editing = None;
+        self.entries.pop()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.entries.is_empty()
+    }
+}
+
+/// 記録の間に画面の隅へ出す文。`elapsed_ms` は始めてからの時間、`limit_ms` は記録の上限。
+pub fn recording_notice(elapsed_ms: u32, limit_ms: u32) -> String {
+    let left = limit_ms.saturating_sub(elapsed_ms).div_ceil(1000);
+    format!("記録中。Pause で終了（残り {left} 秒）")
+}
+
+/// テスト実行の様子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestState {
+    /// 始まるのを待っている（入力先を選んでもらう時間を含む）。
+    Waiting,
+    Running,
+    Finished,
+    /// しばらく待っても始まらなかった。
+    NotStarted,
+}
+
+/// テスト実行の様子を、一定の間隔（[`TEST_WATCH_MS`]）で見張る。
+#[derive(Debug, Default)]
+pub struct TestWatch {
+    /// 実行が見えないまま、または見えてから数えた回数。
+    ticks: u32,
+    seen: bool,
+}
+
+/// [`TestWatch::tick`] を呼ぶ間隔（ミリ秒）。
+pub const TEST_WATCH_MS: u32 = 100;
+/// 始まらないとみなすまでの時間。
+const TEST_START_LIMIT_MS: u32 = 5000;
+
+impl TestWatch {
+    /// `running` は実行中か（始める前の待ち `delay_ms` も実行中に含まれる）。
+    pub fn tick(&mut self, running: bool, delay_ms: u32) -> TestState {
+        if running && !self.seen {
+            self.seen = true;
+            self.ticks = 0;
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        let elapsed = self.ticks.saturating_mul(TEST_WATCH_MS);
+        match (self.seen, running) {
+            (true, true) if elapsed > delay_ms => TestState::Running,
+            (true, false) => TestState::Finished,
+            (false, _) if elapsed >= TEST_START_LIMIT_MS => TestState::NotStarted,
+            _ => TestState::Waiting,
+        }
+    }
+}
+
+/// 定型文を選ぶ欄の選択肢（表示, 手順に入れる名前）と、選んでおく位置を作る。
+///
+/// `names` は定型文の一覧に出る名前、`current` は手順に書かれている名前、`found` はその名前で
+/// 見つかった定型文の、一覧に出る名前。見つからない名前も、消えたことが分かるように並べる。
+pub fn snippet_choices(
+    names: &[String],
+    current: &str,
+    found: Option<&str>,
+) -> (Vec<(String, String)>, Option<usize>) {
+    let mut choices: Vec<(String, String)> = Vec::new();
+    for name in names {
+        // 同じ名前は先のものだけが使われるので、1 つだけ出す。
+        if !choices.iter().any(|(_, value)| value == name) {
+            choices.push((name.clone(), name.clone()));
+        }
+    }
+    let current = current.trim();
+    if current.is_empty() {
+        return (choices, None);
+    }
+    if let Some(index) = found.and_then(|f| choices.iter().position(|(_, value)| value == f)) {
+        // 書かれている名前（グループを省いた名前など）は、選び直すまでそのまま残す。
+        choices[index].1 = current.to_string();
+        return (choices, Some(index));
+    }
+    choices.push((format!("{current}（見つかりません）"), current.to_string()));
+    let last = choices.len() - 1;
+    (choices, Some(last))
+}
+
 /// 全角の数字や記号を半角にそろえる（数の入力欄に日本語入力のまま打った場合に備える）。
 fn ascii_number(text: &str) -> String {
     text.trim()
@@ -2581,5 +2724,82 @@ mod editor_tests {
         assert_eq!(editor_summary(&steps), "手順 5 / 200・待ち時間の合計 1 秒（上限 60 秒）");
         assert_eq!(steps_summary(&steps), "5 手順（合計の待ち時間 1 秒）");
         assert!(steps_summary(&[]).starts_with("手順がありません"));
+    }
+
+    #[test]
+    fn changes_kind_except_loops() {
+        let mut steps = list(&["key", "loop_start", "loop_end"]);
+        assert!(change_kind(&mut steps, 0, "wait"));
+        assert_eq!(steps[0], default_step("wait"));
+        assert!(!change_kind(&mut steps, 0, "wait"));
+        assert!(!change_kind(&mut steps, 0, "loop_end"));
+        assert!(!change_kind(&mut steps, 1, "key"));
+        assert!(!change_kind(&mut steps, 9, "key"));
+        assert_eq!(kinds(&steps), ["wait", "loop_start", "loop_end"]);
+    }
+
+    #[test]
+    fn undo_restores_steps_in_order() {
+        let mut history = History::default();
+        assert!(!history.can_undo());
+        let first = list(&["key", "loop_start", "wait", "loop_end"]);
+        let mut steps = first.clone();
+        // くり返しの組を消す
+        delete_step(&mut steps, 1);
+        history.record(first.clone(), Some(1));
+        // 同じ手順を続けて書き換えた分は、1 回で戻る
+        let second = steps.clone();
+        for ms in [1, 12, 123] {
+            history.before_edit(&steps, 1);
+            steps[1].ms = ms;
+        }
+        // 選び直したあとの書き換えは、別に戻る
+        history.end_edit();
+        let third = steps.clone();
+        history.before_edit(&steps, 1);
+        steps[1].ms = 4;
+        assert_eq!(history.undo(), Some((third, Some(1))));
+        assert_eq!(history.undo(), Some((second, Some(1))));
+        assert_eq!(history.undo(), Some((first, Some(1))));
+        assert_eq!(history.undo(), None);
+        for _ in 0..MAX_UNDO + 5 {
+            history.record(Vec::new(), None);
+        }
+        assert_eq!(history.entries.len(), MAX_UNDO);
+    }
+
+    #[test]
+    fn recording_notice_counts_down() {
+        assert_eq!(recording_notice(0, 120_000), "記録中。Pause で終了（残り 120 秒）");
+        assert!(recording_notice(119_500, 120_000).contains("残り 1 秒"));
+        assert!(recording_notice(130_000, 120_000).contains("残り 0 秒"));
+    }
+
+    #[test]
+    fn test_watch_follows_run() {
+        let mut watch = TestWatch::default();
+        assert_eq!(watch.tick(false, 200), TestState::Waiting);
+        assert_eq!(watch.tick(true, 200), TestState::Waiting);
+        assert_eq!(watch.tick(true, 200), TestState::Waiting);
+        assert_eq!(watch.tick(true, 200), TestState::Running);
+        assert_eq!(watch.tick(false, 200), TestState::Finished);
+        let mut watch = TestWatch::default();
+        let states: Vec<_> = (0..50).map(|_| watch.tick(false, 200)).collect();
+        assert_eq!(states[48], TestState::Waiting);
+        assert_eq!(states[49], TestState::NotStarted);
+    }
+
+    #[test]
+    fn snippet_choices_keep_missing_names() {
+        let names: Vec<String> = ["[社内] 挨拶", "住所", "住所"].iter().map(|s| s.to_string()).collect();
+        let (choices, index) = snippet_choices(&names, "", None);
+        assert_eq!((choices.len(), index), (2, None));
+        // グループを省いた名前は、そのまま残す
+        let (choices, index) = snippet_choices(&names, "挨拶", Some("[社内] 挨拶"));
+        assert_eq!(index, Some(0));
+        assert_eq!(choices[0], ("[社内] 挨拶".to_string(), "挨拶".to_string()));
+        let (choices, index) = snippet_choices(&names, "消した", None);
+        assert_eq!(index, Some(2));
+        assert_eq!(choices[2], ("消した（見つかりません）".to_string(), "消した".to_string()));
     }
 }

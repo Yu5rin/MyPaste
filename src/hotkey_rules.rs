@@ -1230,8 +1230,6 @@ pub fn find_conflict(
 /// 比べる（対象アプリが空ならすべてのアプリ。対象アプリが重ならない 2 つは重ならない）。
 /// `index` の割り当てが読めないときや、範囲の外のときは `None`。`index` の割り当て自身が
 /// 止めてあっても調べる（編集中の割り当てを確かめるため）。
-// 割り当ての画面で、重なりを知らせるのに使う（画面の担当が使う）。
-#[allow(dead_code)]
 pub fn find_trigger_conflict(settings: &[HotkeyRuleSetting], index: usize) -> Option<usize> {
     let subject = Rule::from_setting(settings.get(index)?).ok()?;
     settings
@@ -1244,6 +1242,15 @@ pub fn find_trigger_conflict(settings: &[HotkeyRuleSetting], index: usize) -> Op
             })
         })
         .map(|(i, _)| i)
+}
+
+/// 有効な割り当てどうしで、同じきっかけで同じアプリに効くいちばん前の組（0 から。上にあるほうが先）。
+pub fn first_overlap(settings: &[HotkeyRuleSetting]) -> Option<(usize, usize)> {
+    settings
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.enabled)
+        .find_map(|(i, _)| find_trigger_conflict(settings, i).map(|j| (i.min(j), i.max(j))))
 }
 
 #[cfg(test)]
@@ -1977,5 +1984,18 @@ mod tests {
             }
         );
         assert_eq!(describe(&rules[1]), "F9 → キーを送る「Ctrl+Alt+V, V, Enter」（EXCEL.EXE）");
+    }
+
+    #[test]
+    fn first_overlap_skips_disabled() {
+        let mut rules = vec![
+            setting("F9", "block", ""),
+            setting("Ctrl+Q", "block", ""),
+            setting("Ctrl+Q", "paste_plain", ""),
+        ];
+        assert_eq!(first_overlap(&rules), Some((1, 2)));
+        rules[1].enabled = false;
+        assert_eq!(first_overlap(&rules), None);
+        assert_eq!(first_overlap(&[]), None);
     }
 }
