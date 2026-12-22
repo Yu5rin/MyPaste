@@ -1653,6 +1653,12 @@ unsafe fn with_dialog<R>(hwnd: HWND, show: impl FnOnce() -> R) -> R {
         let _ = SetForegroundWindow(target);
     }
     with_state(|st| st.away = 0);
+    // 画面を Enter や Esc で閉じて押したままなら、一覧には届けない。0x0D = Enter、0x1B = Esc
+    for vk in [0x0D_u32, 0x1B] {
+        if GetAsyncKeyState(vk as i32) < 0 {
+            keys().swallow_until_release(vk, GetTickCount());
+        }
+    }
     MENU_OPEN.store(false, Ordering::SeqCst);
     result
 }

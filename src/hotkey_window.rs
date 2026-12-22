@@ -1238,14 +1238,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DPICHANGED => {
             let old = CONTEXT.with(|c| c.borrow().as_ref().map(|context| context.font));
-            let font = macro_window::on_dpi_changed_fitted(
-                hwnd,
-                ITEMS,
-                wparam,
-                lparam,
-                old.unwrap_or_default(),
-                (CLIENT_W, CLIENT_H),
-            );
+            let font = ui::on_dpi_changed(hwnd, ITEMS, wparam, lparam, old.unwrap_or_default());
             CONTEXT.with(|c| {
                 if let Some(context) = c.borrow_mut().as_mut() {
                     context.font = font;

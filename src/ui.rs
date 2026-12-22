@@ -142,13 +142,21 @@ pub unsafe fn ask_yes_no(owner: HWND, text: &str) -> bool {
 /// 取り返しのつかない操作（消す・捨てる・置き換える）の確認。既定のボタンは「いいえ」なので、
 /// Enter を続けて押しても実行しない。「はい」なら `true`。
 pub unsafe fn ask_danger(owner: HWND, text: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
     let text = wide(text);
+    // 持ち主の無い確認は、ほかの画面の後ろに隠れないようにする。
+    let front = if owner.is_invalid() {
+        MB_SETFOREGROUND | MB_TOPMOST
+    } else {
+        MESSAGEBOX_STYLE(0)
+    };
     MessageBoxW(
         owner,
         PCWSTR(text.as_ptr()),
         w!("アタイの貼り付け"),
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | front,
     ) == IDYES
 }
 
@@ -157,8 +165,55 @@ pub unsafe fn ask_danger(owner: HWND, text: &str) -> bool {
 ///
 /// `TaskDialogIndirect` は Common Controls 6（マニフェストで指定）にしか無いので、実行時に
 /// 読み込む（マニフェストの無いテスト用の実行ファイルが起動できなくならないように）。
-/// 使えないときは `None`（何もしない側）を返す。
+/// 使えないときは、はい・いいえの画面に読み替えて尋ねる（閉じられない画面を作らないように）。
 pub unsafe fn ask_choice(owner: HWND, text: &str, buttons: &[&str], default: usize) -> Option<usize> {
+    match task_choice(owner, text, buttons, default) {
+        Ok(choice) => choice,
+        Err(()) => {
+            log::warn!("ボタンに名前を付けた確認を出せないため、はい・いいえで尋ねます");
+            fallback_choice(owner, text, buttons, default)
+        }
+    }
+}
+
+/// [`ask_choice`] の代わり。ボタンの意味は本文に書き足す。
+unsafe fn fallback_choice(owner: HWND, text: &str, buttons: &[&str], default: usize) -> Option<usize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDNO, IDYES, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_DEFBUTTON3, MB_ICONQUESTION, MB_YESNO,
+        MB_YESNOCANCEL,
+    };
+    let mut body = text.to_string();
+    body.push('\n');
+    for (name, label) in ["はい", "いいえ", "キャンセル"].iter().zip(buttons) {
+        body.push_str(&format!("\n「{name}」: {label}"));
+    }
+    let kind = if buttons.len() > 2 { MB_YESNOCANCEL } else { MB_YESNO };
+    let default = match default {
+        0 => MB_DEFBUTTON1,
+        1 => MB_DEFBUTTON2,
+        _ => MB_DEFBUTTON3,
+    };
+    let body = wide(&body);
+    let answer = MessageBoxW(
+        owner,
+        PCWSTR(body.as_ptr()),
+        w!("アタイの貼り付け"),
+        kind | default | MB_ICONQUESTION,
+    );
+    match answer {
+        IDYES => Some(0),
+        IDNO => Some(1),
+        _ => (buttons.len() > 2).then_some(2),
+    }
+}
+
+/// `TaskDialogIndirect` で尋ねる。画面を出せなければ `Err`。
+unsafe fn task_choice(
+    owner: HWND,
+    text: &str,
+    buttons: &[&str],
+    default: usize,
+) -> Result<Option<usize>, ()> {
     use windows::core::{s, HRESULT};
     use windows::Win32::Foundation::BOOL;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -174,8 +229,8 @@ pub unsafe fn ask_choice(owner: HWND, text: &str, buttons: &[&str], default: usi
     // IDCANCEL などと重ならない番号を付ける。
     const FIRST_ID: i32 = 100;
 
-    let library = LoadLibraryW(w!("comctl32.dll")).ok()?;
-    let proc = GetProcAddress(library, s!("TaskDialogIndirect"))?;
+    let library = LoadLibraryW(w!("comctl32.dll")).map_err(|_| ())?;
+    let proc = GetProcAddress(library, s!("TaskDialogIndirect")).ok_or(())?;
     let task_dialog: TaskDialogFn = std::mem::transmute(proc);
 
     let title = wide("アタイの貼り付け");
@@ -203,9 +258,10 @@ pub unsafe fn ask_choice(owner: HWND, text: &str, buttons: &[&str], default: usi
     let mut pressed = 0;
     task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut())
         .ok()
-        .ok()?;
-    let index = usize::try_from(pressed - FIRST_ID).ok()?;
-    (index < buttons.len()).then_some(index)
+        .map_err(|_| ())?;
+    Ok(usize::try_from(pressed - FIRST_ID)
+        .ok()
+        .filter(|&index| index < buttons.len()))
 }
 
 /// アプリの終了時に、画面を「保存せず・確かめずに」閉じさせるメッセージ。

@@ -1217,7 +1217,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if code == BN_CLICKED {
                 match id {
                     // Enter は「OK」として届く。アプリを入力しているところなら「追加」にする。
-                    ID_SAVE if editing_app_mode(hwnd) => on_add_app_mode(hwnd),
+                    // 欄に足していないアプリがあるときだけ「追加」にする（空なら「OK」のまま）。
+                    ID_SAVE if editing_app_mode(hwnd) && app_mode_not_added(hwnd).is_some() => {
+                        on_add_app_mode(hwnd)
+                    }
                     ID_SAVE => on_save(hwnd, true),
                     ID_APPLY => on_save(hwnd, false),
                     ID_CANCEL => on_close(hwnd),

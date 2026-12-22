@@ -449,6 +449,13 @@ pub fn open_history_list() {
                 std::thread::sleep(REACTIVATE_POLL);
             }
         }
+        // このアプリが前面のままだと、選んだものの貼り付け先が無い。
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            ime_indicator::notify("貼り付け先の画面を選んでから、もう一度開いてください");
+            return;
+        }
     }
     dispatch(Action::ClipboardHistory, Hotkey::NONE);
 }
@@ -458,16 +465,27 @@ pub fn open_history_list() {
 unsafe fn front_app_window() -> Option<HWND> {
     let own = GetCurrentProcessId();
     let mut next = GetTopWindow(None).ok();
+    // 常に手前に出す道具のウィンドウより、使っていたアプリを優先する。
+    let mut topmost = None;
     while let Some(window) = next {
         if is_front_app(window, own) {
-            return Some(window);
+            if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                return Some(window);
+            }
+            topmost.get_or_insert(window);
         }
         next = GetWindow(window, GW_HWNDNEXT).ok();
     }
-    None
+    topmost
 }
 
 unsafe fn is_front_app(window: HWND, own: u32) -> bool {
+    // このアプリの画面は、題名を聞く前に除く（別のスレッドの画面へ問い合わせないように）。
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    if pid == own {
+        return false;
+    }
     if !IsWindowVisible(window).as_bool()
         || IsIconic(window).as_bool()
         || GetWindowTextLengthW(window) == 0
@@ -477,11 +495,6 @@ unsafe fn is_front_app(window: HWND, own: u32) -> bool {
     }
     let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
     if style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
-        return false;
-    }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(window, Some(&mut pid));
-    if pid == own {
         return false;
     }
     // ストアアプリなどは、見えていない間も「見えている」ウィンドウを持っていることがある。

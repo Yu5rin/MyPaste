@@ -815,6 +815,14 @@ impl KeyGate {
         }
     }
 
+    /// 一覧の上に出した画面を閉じたキーが、まだ押されている。離すまで握りつぶす
+    /// （オートリピートが一覧に届かないように）。
+    pub fn swallow_until_release(&mut self, vk: u32, now: u32) {
+        self.held.retain(|k| k.vk != vk);
+        // 番号 0 はどの一覧でもないので、一覧には渡らない。
+        self.hold(vk, 0, now);
+    }
+
     /// 一覧を出した。取っておいたキー（この一覧に渡すもの）を返す。
     pub fn shown(&mut self) -> Vec<u32> {
         self.generation = self.generation.wrapping_add(1);

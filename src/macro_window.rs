@@ -21,20 +21,20 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, VK_CONTROL, VK_DELETE, VK_DOWN, VK_RETURN, VK_UP, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindowLongW,
+    DispatchMessageW, GetCursorPos, GetDlgCtrlID, GetDlgItem, GetMessageW, 
     GetWindowRect, IsChild, IsDialogMessageW, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
     SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, DLGC_DEFPUSHBUTTON,
-    DLGC_UNDEFPUSHBUTTON, DLGC_WANTALLKEYS, GWL_STYLE, HMENU, HWND_TOPMOST, IDCANCEL, IDOK,
+    DLGC_UNDEFPUSHBUTTON, DLGC_WANTALLKEYS, HMENU, HWND_TOPMOST, IDCANCEL, IDOK,
     LWA_ALPHA, MB_ICONINFORMATION, MB_ICONWARNING, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_DPICHANGED, WM_GETDLGCODE, WM_KEYDOWN, WM_QUIT, WM_SETFONT, WM_TIMER, WS_BORDER,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -534,38 +534,6 @@ pub unsafe fn handle_enter(hwnd: HWND, msg: &MSG) -> bool {
         return true;
     }
     code & DLGC_WANTALLKEYS == 0
-}
-
-/// 別の DPI のモニターへ移ったとき（`WM_DPICHANGED`）の処理（キー割り当て画面と共通）。
-/// 開くときと同じく、移った先の作業領域に収まる DPI にする。新しいフォントを返す。
-pub unsafe fn on_dpi_changed_fitted(
-    hwnd: HWND,
-    items: &[Item],
-    wparam: WPARAM,
-    lparam: LPARAM,
-    old_font: HFONT,
-    (client_w, client_h): (i32, i32),
-) -> HFONT {
-    let actual = (wparam.0 & 0xFFFF) as u32;
-    let dpi = ui::fit_dpi(actual, client_w, client_h);
-    let suggested = *(lparam.0 as *const RECT);
-    // 勧められた大きさは前の画面の大きさから計算されているので、縮めた分を計算し直す。
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: ui::scale(client_w, dpi),
-        bottom: ui::scale(client_h, dpi),
-    };
-    let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
-    let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE::default(), actual);
-    let target = RECT {
-        left: suggested.left,
-        top: suggested.top,
-        right: suggested.left + rect.right - rect.left,
-        bottom: suggested.top + rect.bottom - rect.top,
-    };
-    let dpi = WPARAM(dpi as usize | (dpi as usize) << 16);
-    ui::on_dpi_changed(hwnd, items, dpi, LPARAM(&target as *const RECT as isize), old_font)
 }
 
 /// `Ctrl+Z`: 入力欄に戻せる書き換えがあればその欄に任せ、無ければ手順を元に戻す。扱ったら `true`。
@@ -1427,14 +1395,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_DPICHANGED => {
             let old = with(|ctx| ctx.font);
-            let font = on_dpi_changed_fitted(
-                hwnd,
-                ITEMS,
-                wparam,
-                lparam,
-                old.unwrap_or_default(),
-                (CLIENT_W, CLIENT_H),
-            );
+            let font = ui::on_dpi_changed(hwnd, ITEMS, wparam, lparam, old.unwrap_or_default());
             // 文字の大きさが変わるので、一覧の横スクロールの幅を測り直す。
             let rows = with(|ctx| {
                 ctx.font = font;
