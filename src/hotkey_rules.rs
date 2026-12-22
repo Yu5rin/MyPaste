@@ -995,6 +995,11 @@ pub fn compile(settings: &[HotkeyRuleSetting]) -> (Vec<Rule>, Vec<String>) {
     (rules, problems)
 }
 
+/// クリップボードの履歴の一覧を出す割り当てがあるか（あれば、設定の履歴が OFF でも記録する）。
+pub fn opens_history(rules: &[Rule]) -> bool {
+    rules.iter().any(|r| r.action == Action::ClipboardHistory)
+}
+
 /// 送るキーの列（`"Ctrl+Alt+V, V, Enter"`）を読む。
 pub fn parse_key_sequence(text: &str) -> Result<Vec<Hotkey>, String> {
     let keys: Vec<Hotkey> = text
@@ -1256,6 +1261,16 @@ pub fn first_overlap(settings: &[HotkeyRuleSetting]) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_enabled_history_rules_open_the_history() {
+        let mut rule = setting("Ctrl+Alt+J", "clipboard_history", "");
+        let block = setting("Ctrl+Alt+K", "block", "");
+        assert!(!opens_history(&compile(std::slice::from_ref(&block)).0));
+        assert!(opens_history(&compile(&[block, rule.clone()]).0));
+        rule.enabled = false;
+        assert!(!opens_history(&compile(&[rule]).0));
+    }
 
     fn setting(hotkey: &str, action: &str, value: &str) -> HotkeyRuleSetting {
         HotkeyRuleSetting {

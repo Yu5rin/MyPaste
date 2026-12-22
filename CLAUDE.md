@@ -73,6 +73,7 @@ src/
  ├ excel_check.rs   // 対象アプリの判定（フォアグラウンドプロセス名）
  ├ remap_logic.rs   // キーの組み合わせ・対象アプリの解析と検証（Win32 非依存）
  ├ settings_window.rs // 設定画面（Win32 標準コントロール）
+ ├ settings_logic.rs // 設定画面の判断ロジック（Win32 非依存）
  ├ hotkey_window.rs // キー割り当て画面
  ├ macro_window.rs  // マクロの手順の編集画面
  ├ macros.rs        // マクロの手順の解釈・検証（Win32 非依存）

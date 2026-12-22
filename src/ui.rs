@@ -127,18 +127,6 @@ pub unsafe fn list_index(hwnd: HWND, id: i32) -> Option<usize> {
     usize::try_from(index).ok()
 }
 
-/// はい・いいえで尋ねる。「はい」なら `true`。
-pub unsafe fn ask_yes_no(owner: HWND, text: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
-    let text = wide(text);
-    MessageBoxW(
-        owner,
-        PCWSTR(text.as_ptr()),
-        w!("アタイの貼り付け"),
-        MB_YESNO | MB_ICONQUESTION,
-    ) == IDYES
-}
-
 /// 取り返しのつかない操作（消す・捨てる・置き換える）の確認。既定のボタンは「いいえ」なので、
 /// Enter を続けて押しても実行しない。「はい」なら `true`。
 pub unsafe fn ask_danger(owner: HWND, text: &str) -> bool {
@@ -367,6 +355,16 @@ impl SingleWindow {
     /// 作った画面を知らせる（手前に出す・閉じるときの宛先）。閉じたら `HWND::default()`。
     pub fn set_window(&self, hwnd: HWND) {
         self.window.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+
+    /// 開いている画面にメッセージを送る（開いていなければ何もしない）。
+    pub fn post(&self, msg: u32) {
+        let window = self.window.load(Ordering::SeqCst);
+        if window != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(window as *mut core::ffi::c_void), msg, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     /// 開いていれば閉じ（保存はしない。変更の有無も確かめない）、スレッドが終わるのを待つ。
@@ -813,6 +811,77 @@ pub unsafe fn add_tabs(hwnd: HWND, id: i32, names: &[&str]) {
         };
         SendMessageW(tabs, TCM_INSERTITEMW, WPARAM(i), LPARAM(&item as *const TCITEMW as isize));
     }
+}
+
+/// すべての見出しが 1 列に収まるようにする（あふれると、右端に送りの矢印が出て最後のタブが隠れる）。
+/// 位置と文字の大きさを決めたあとで呼ぶ。
+///
+/// 実際の幅を測り、あふれるときだけ見出しの左右の余白を詰める。それでも収まらなければ（文字の幅の
+/// 広いフォントなど）、幅を等分して、どのタブも必ず選べるようにする。
+pub unsafe fn fit_tabs(hwnd: HWND, id: i32) {
+    use windows::Win32::UI::Controls::{
+        TCM_GETITEMCOUNT, TCM_SETITEMSIZE, TCM_SETPADDING, TCS_FIXEDWIDTH,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongW, SetWindowLongW, GWL_STYLE, WM_GETFONT,
+    };
+    let Ok(tabs) = GetDlgItem(hwnd, id) else {
+        return;
+    };
+    let mut client = RECT::default();
+    let count = SendMessageW(tabs, TCM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0 as i32;
+    if GetClientRect(tabs, &mut client).is_err() || count <= 0 {
+        return;
+    }
+    // 選ばれている見出しは、左右に少しはみ出して描かれる。
+    let room = client.right - client.left - 4;
+    let pair = |low: i32, high: i32| LPARAM(((high << 16) | (low & 0xFFFF)) as isize);
+    let height = |rect: RECT| (rect.bottom - rect.top).max(1);
+    let style = GetWindowLongW(tabs, GWL_STYLE);
+    if style as u32 & TCS_FIXEDWIDTH != 0 {
+        // 前に等分にした。今の大きさで等分し直す。
+        if let Some((_, first)) = tabs_extent(tabs, count) {
+            SendMessageW(tabs, TCM_SETITEMSIZE, WPARAM(0), pair(room / count, height(first)));
+        }
+        return;
+    }
+    for padding in [None, Some(4), Some(2), Some(0)] {
+        if let Some(padding) = padding {
+            SendMessageW(tabs, TCM_SETPADDING, WPARAM(0), pair(padding, 3));
+            // 余白は、文字を設定し直したときに見出しの幅へ反映される。
+            let font = SendMessageW(tabs, WM_GETFONT, WPARAM(0), LPARAM(0));
+            SendMessageW(tabs, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        match tabs_extent(tabs, count) {
+            Some((extent, _)) if extent > room => {
+                log::info!("タブの見出しが収まりません（{extent} / {room} px）");
+            }
+            _ => return,
+        }
+    }
+    let Some((_, first)) = tabs_extent(tabs, count) else {
+        return;
+    };
+    SetWindowLongW(tabs, GWL_STYLE, style | TCS_FIXEDWIDTH as i32);
+    SendMessageW(tabs, TCM_SETITEMSIZE, WPARAM(0), pair(room / count, height(first)));
+}
+
+/// 見出しの並びの全体の幅と、最初の見出しの場所。
+unsafe fn tabs_extent(tabs: HWND, count: i32) -> Option<(i32, RECT)> {
+    use windows::Win32::UI::Controls::TCM_GETITEMRECT;
+    let rect = |index: i32| {
+        let mut rect = RECT::default();
+        let got = SendMessageW(
+            tabs,
+            TCM_GETITEMRECT,
+            WPARAM(index as usize),
+            LPARAM(&mut rect as *mut RECT as isize),
+        );
+        (got.0 != 0).then_some(rect)
+    };
+    let first = rect(0)?;
+    let last = rect(count - 1)?;
+    Some((last.right - first.left, first))
 }
 
 /// 選ばれているタブ。
