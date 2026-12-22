@@ -24,9 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
     GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsDialogMessageW, IsWindow, IsWindowVisible, PostQuitMessage, SetForegroundWindow,
+    IsDialogMessageW, IsWindow, IsWindowVisible, PostQuitMessage, SendDlgItemMessageW,
+    SetForegroundWindow,
     ShowWindow, TranslateMessage, GWL_EXSTYLE, IDCANCEL, IDOK, MSG, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_DPICHANGED, WM_QUIT, WS_EX_TOOLWINDOW,
+    LB_GETSEL, LB_SETSEL, WM_COMMAND, WM_DPICHANGED, WM_QUIT, WS_EX_TOOLWINDOW,
 };
 
 use crate::excel_check;
@@ -50,13 +51,13 @@ const ITEMS: &[Item] = &[
     item(
         700,
         Kind::Note,
-        "追加するアプリを選んで「追加」を押します（ダブルクリックでも追加できます）。一覧に無いときは、そのアプリを起動してから「一覧を更新」を押します。",
+        "追加するアプリを選んで「追加」を押します（ダブルクリックでも追加できます。まとめて足すときは Ctrl か Shift を押しながら選びます）。一覧に無いときは、そのアプリを起動してから「一覧を更新」を押します。",
         12,
         10,
         456,
         52,
     ),
-    item(ID_LIST, Kind::ListBox, "", 12, 66, 456, 262),
+    item(ID_LIST, Kind::MultiListBox, "", 12, 66, 456, 262),
     item(
         701,
         Kind::Note,
@@ -75,7 +76,9 @@ const ITEMS: &[Item] = &[
 struct Context {
     apps: Vec<RunningApp>,
     owner: HWND,
-    chosen: Option<String>,
+    /// 複数のアプリを選べるか。
+    multi: bool,
+    chosen: Vec<String>,
     font: windows::Win32::Graphics::Gdi::HFONT,
 }
 
@@ -83,27 +86,31 @@ thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
 }
 
-/// 画面を開き、選ばれたプロセス名（例 `EXCEL.EXE`）を返す。キャンセルなら `None`。
+/// 画面を開き、選ばれたプロセス名（例 `EXCEL.EXE`）を返す。キャンセルなら空。
+/// `multi` が `false` なら、1 つ選んでいるときだけ「追加」を押せる。
 ///
 /// 戻ったとき、呼び出し元の画面が閉じられている（アプリの終了など）ことがある。
 /// 呼び出し元は `IsWindow` で確かめてから欄を書き換える。
-pub unsafe fn choose(owner: HWND) -> Option<String> {
+pub unsafe fn choose(owner: HWND, multi: bool) -> Vec<String> {
     if CONTEXT.with(|c| c.borrow().is_some()) {
-        return None;
+        return Vec::new();
     }
-    let hwnd = ui::create_owned_window(
+    let Some(hwnd) = ui::create_owned_window(
         w!("AtaiPasteProcessPicker"),
         Some(wnd_proc),
         "アプリを選ぶ",
         owner,
-    )?;
+    ) else {
+        return Vec::new();
+    };
     let dpi = ui::fit_dpi(GetDpiForWindow(hwnd), CLIENT_W, CLIENT_H);
     let font = ui::create_ui_font(dpi);
     CONTEXT.with(|c| {
         *c.borrow_mut() = Some(Context {
             apps: Vec::new(),
             owner,
-            chosen: None,
+            multi,
+            chosen: Vec::new(),
             font,
         })
     });
@@ -137,14 +144,16 @@ pub unsafe fn choose(owner: HWND) -> Option<String> {
         let _ = EnableWindow(owner, true);
         let _ = DestroyWindow(hwnd);
     }
-    let context = CONTEXT.with(|c| c.borrow_mut().take())?;
+    let Some(context) = CONTEXT.with(|c| c.borrow_mut().take()) else {
+        return Vec::new();
+    };
     let _ = DeleteObject(context.font);
     context.chosen
 }
 
 /// 開いているウィンドウを集めて一覧に入れる（前に選んでいたアプリがあれば選び直す）。
 unsafe fn fill_list(hwnd: HWND) {
-    let previous = selected_name(hwnd);
+    let previous = selected_names(hwnd);
     let apps = running_apps();
     let empty = apps.is_empty();
     let rows: Vec<String> = if empty {
@@ -153,18 +162,34 @@ unsafe fn fill_list(hwnd: HWND) {
     } else {
         apps.iter().map(remap_logic::running_app_row).collect()
     };
-    let select = previous
-        .and_then(|name| apps.iter().position(|a| a.name == name))
-        .or(if empty { None } else { Some(0) });
-    ui::set_list_items(hwnd, ID_LIST, &rows, select);
+    ui::set_list_items(hwnd, ID_LIST, &rows, None);
+    let mut selected: Vec<usize> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| previous.contains(&app.name))
+        .map(|(i, _)| i)
+        .collect();
+    if selected.is_empty() && !empty {
+        selected.push(0);
+    }
+    for index in selected {
+        SendDlgItemMessageW(hwnd, ID_LIST, LB_SETSEL, WPARAM(1), LPARAM(index as isize));
+    }
     ui::fit_list_width(hwnd, ID_LIST, &rows);
     ui::set_enabled(hwnd, ID_LIST, !empty);
-    ui::set_enabled(hwnd, ID_OK, !empty);
     CONTEXT.with(|c| {
         if let Some(context) = c.borrow_mut().as_mut() {
             context.apps = apps;
         }
     });
+    update_ok(hwnd);
+}
+
+/// 「追加」は、足せる数だけ選んでいるときに押せるようにする。
+unsafe fn update_ok(hwnd: HWND) {
+    let count = selected_names(hwnd).len();
+    let multi = CONTEXT.with(|c| c.borrow().as_ref().is_some_and(|context| context.multi));
+    ui::set_enabled(hwnd, ID_OK, count == 1 || (multi && count > 1));
 }
 
 /// 一覧に移る（選べるアプリが無ければ「一覧を更新」へ）。
@@ -173,13 +198,21 @@ unsafe fn focus_list(hwnd: HWND) {
     ui::focus(hwnd, if empty { ID_REFRESH } else { ID_LIST });
 }
 
-/// 一覧で選んでいるアプリのプロセス名。
-unsafe fn selected_name(hwnd: HWND) -> Option<String> {
-    let index = ui::list_index(hwnd, ID_LIST)?;
+/// 一覧で選んでいるアプリのプロセス名（上から順）。
+unsafe fn selected_names(hwnd: HWND) -> Vec<String> {
     CONTEXT.with(|c| {
-        c.borrow()
+        let apps: Vec<String> = c
+            .borrow()
             .as_ref()
-            .and_then(|context| context.apps.get(index).map(|a| a.name.clone()))
+            .map(|context| context.apps.iter().map(|a| a.name.clone()).collect())
+            .unwrap_or_default();
+        apps.into_iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                SendDlgItemMessageW(hwnd, ID_LIST, LB_GETSEL, WPARAM(*i), LPARAM(0)).0 > 0
+            })
+            .map(|(_, name)| name)
+            .collect()
     })
 }
 
@@ -245,12 +278,14 @@ unsafe fn window_title(hwnd: HWND) -> String {
 
 /// 選んだアプリを結果にして閉じる。
 unsafe fn accept(hwnd: HWND) {
-    let Some(name) = selected_name(hwnd) else {
+    let names = selected_names(hwnd);
+    let multi = CONTEXT.with(|c| c.borrow().as_ref().is_some_and(|context| context.multi));
+    if names.is_empty() || (!multi && names.len() > 1) {
         return;
-    };
+    }
     CONTEXT.with(|c| {
         if let Some(context) = c.borrow_mut().as_mut() {
-            context.chosen = Some(name);
+            context.chosen = names;
         }
     });
     close(hwnd);
@@ -271,6 +306,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let id = (wparam.0 & 0xFFFF) as i32;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             match (id, code) {
+                (ID_LIST, ui::LBN_SELCHANGE) => update_ok(hwnd),
                 (ID_LIST, LBN_DBLCLK) => accept(hwnd),
                 (ID_OK, ui::BN_CLICKED) => accept(hwnd),
                 (ID_CANCEL, ui::BN_CLICKED) => close(hwnd),

@@ -1129,10 +1129,6 @@ unsafe fn show_history_until_closed() {
         let config = history_config();
         let items = history_items();
         let snippets = snippets();
-        if items.is_empty() && snippets.is_empty() {
-            ime_indicator::notify("コピーした履歴はまだありません");
-            return;
-        }
         let Some(outcome) =
             history_window::choose(items, snippets, config.view, target, resume.take())
         else {

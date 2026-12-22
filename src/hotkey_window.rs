@@ -291,10 +291,6 @@ struct Context {
     exclude_keep: Vec<String>,
 }
 
-// ボタンに名前を付けた確認（`ui::ask_choice`）に替えたので、「はい・いいえ・キャンセル」の確認は
-// 使わなくなった。`ui.rs` から消すときに、この行も消す。
-const _: unsafe fn(HWND, &str) -> Option<bool> = ui::ask_yes_no_cancel;
-
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
 }
@@ -1018,14 +1014,15 @@ unsafe fn read_editor(hwnd: HWND) -> Result<HotkeyRuleSetting, (i32, String)> {
 
 /// 「選ぶ...」: 開いているアプリの一覧からプロセス名を選び、対象アプリの欄に足す。
 unsafe fn on_pick_app(hwnd: HWND) {
-    let Some(name) = process_picker::choose(hwnd) else {
-        return;
-    };
-    if !IsWindow(hwnd).as_bool() {
+    let names = process_picker::choose(hwnd, true);
+    if names.is_empty() || !IsWindow(hwnd).as_bool() {
         return;
     }
-    let apps = remap_logic::add_app(&get_text(hwnd, ID_APPS), &name);
-    set_text(hwnd, ID_APPS, &remap_logic::apps_to_line(&apps));
+    let mut text = get_text(hwnd, ID_APPS);
+    for name in &names {
+        text = remap_logic::apps_to_line(&remap_logic::add_app(&text, name));
+    }
+    set_text(hwnd, ID_APPS, &text);
     ui::focus(hwnd, ID_APPS);
 }
 

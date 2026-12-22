@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, SetPropW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
     BS_PUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, HMENU, LBS_NOTIFY,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_NUMBER, ES_WANTRETURN, HMENU, LBS_EXTENDEDSEL, LBS_NOTIFY,
     MB_OK, MESSAGEBOX_STYLE, MSG, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WNDCLASSW,
     WNDPROC, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -139,23 +139,6 @@ pub unsafe fn ask_yes_no(owner: HWND, text: &str) -> bool {
     ) == IDYES
 }
 
-/// 「はい」「いいえ」「キャンセル」で尋ねる。「はい」なら `Some(true)`、「いいえ」なら
-/// `Some(false)`、キャンセル（Esc や閉じるボタンも）なら `None`。
-pub unsafe fn ask_yes_no_cancel(owner: HWND, text: &str) -> Option<bool> {
-    use windows::Win32::UI::WindowsAndMessaging::{IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL};
-    let text = wide(text);
-    match MessageBoxW(
-        owner,
-        PCWSTR(text.as_ptr()),
-        w!("アタイの貼り付け"),
-        MB_YESNOCANCEL | MB_ICONQUESTION,
-    ) {
-        IDYES => Some(true),
-        IDNO => Some(false),
-        _ => None,
-    }
-}
-
 /// 取り返しのつかない操作（消す・捨てる・置き換える）の確認。既定のボタンは「いいえ」なので、
 /// Enter を続けて押しても実行しない。「はい」なら `true`。
 pub unsafe fn ask_danger(owner: HWND, text: &str) -> bool {
@@ -246,6 +229,8 @@ pub enum Kind {
     NumberEdit,
     MultiEdit,
     ListBox,
+    /// 複数の行を選べる一覧（Ctrl・Shift と組み合わせる）。
+    MultiListBox,
     Button,
     DefaultButton,
     /// ページを切り替えるタブ（見出しの並びだけを使い、中身は同じ画面の上に出し分ける）。
@@ -632,6 +617,11 @@ pub unsafe fn create_controls(hwnd: HWND, items: &[Item], font: HFONT) {
             Kind::ListBox => (
                 w!("LISTBOX"),
                 LBS_NOTIFY as u32 | WS_VSCROLL.0 | WS_HSCROLL.0 | WS_TABSTOP.0,
+                WS_EX_CLIENTEDGE.0,
+            ),
+            Kind::MultiListBox => (
+                w!("LISTBOX"),
+                LBS_NOTIFY as u32 | LBS_EXTENDEDSEL as u32 | WS_VSCROLL.0 | WS_HSCROLL.0 | WS_TABSTOP.0,
                 WS_EX_CLIENTEDGE.0,
             ),
             Kind::Tabs => (w!("SysTabControl32"), WS_TABSTOP.0 | WS_CLIPSIBLINGS.0, 0),

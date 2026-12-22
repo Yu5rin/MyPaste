@@ -1283,20 +1283,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 /// 「アプリを選ぶ...」: 開いているアプリの一覧から選び、実行ファイル名を `id` の欄に足す。
 unsafe fn on_pick_app(hwnd: HWND, id: i32) {
-    let Some(name) = process_picker::choose(hwnd) else {
-        return;
-    };
-    if !IsWindow(hwnd).as_bool() {
+    // アプリ別の入力モードは 1 つずつ足すので、1 つだけ選ぶ。
+    let names = process_picker::choose(hwnd, id != ID_AM_APP);
+    if names.is_empty() || !IsWindow(hwnd).as_bool() {
         return;
     }
     if id == ID_AM_APP {
-        // アプリ別の入力モードは 1 つずつ足すので、選んだアプリで置き換える。
-        set_text(hwnd, id, &name);
+        set_text(hwnd, id, &names[0]);
         ui::focus(hwnd, ID_AM_MODE);
         return;
     }
-    let apps = remap_logic::add_app(&get_text(hwnd, id), &name);
-    set_text(hwnd, id, &remap_logic::apps_to_text(&apps));
+    let mut text = get_text(hwnd, id);
+    for name in &names {
+        text = remap_logic::apps_to_text(&remap_logic::add_app(&text, name));
+    }
+    set_text(hwnd, id, &text);
     ui::focus(hwnd, id);
 }
 
