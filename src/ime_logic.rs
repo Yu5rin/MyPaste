@@ -122,18 +122,31 @@ pub fn origin_near_point(
     size: i32,
     gap: i32,
 ) -> (i32, i32) {
+    rect_origin_near_point(x, y_top, y_below, work, (size, size), gap)
+}
+
+/// [`origin_near_point`] の、幅と高さ（`size`）が違うもの（横長のお知らせ用）。
+pub fn rect_origin_near_point(
+    x: i32,
+    y_top: i32,
+    y_below: i32,
+    work: (i32, i32, i32, i32),
+    size: (i32, i32),
+    gap: i32,
+) -> (i32, i32) {
     let (left, top, right, bottom) = work;
+    let (width, height) = size;
     let mut ox = x + gap;
-    if ox + size > right {
-        ox = x - gap - size;
+    if ox + width > right {
+        ox = x - gap - width;
     }
     let mut oy = y_below + gap;
-    if oy + size > bottom {
-        oy = y_top - gap - size;
+    if oy + height > bottom {
+        oy = y_top - gap - height;
     }
     // 作業領域が表示より小さい極端な場合でも、左上は作業領域の中に置く。
-    ox = ox.min(right - size).max(left);
-    oy = oy.min(bottom - size).max(top);
+    ox = ox.min(right - width).max(left);
+    oy = oy.min(bottom - height).max(top);
     (ox, oy)
 }
 
@@ -586,11 +599,67 @@ pub fn scale_for_dpi(base: i32, dpi: u32) -> i32 {
     ((i64::from(base) * i64::from(dpi) + 48) / 96) as i32
 }
 
-/// 表示領域（作業領域）の中央に、一辺 `size` の正方形を置いたときの左上座標。
-pub fn centered_origin(left: i32, top: i32, right: i32, bottom: i32, size: i32) -> (i32, i32) {
-    let x = left + (right - left - size) / 2;
-    let y = top + (bottom - top - size) / 2;
+/// 表示領域（作業領域。`left, top, right, bottom`）の中央に、`size`（幅・高さ）の四角を
+/// 置いたときの左上座標。
+pub fn centered_origin(work: (i32, i32, i32, i32), size: (i32, i32)) -> (i32, i32) {
+    let (left, top, right, bottom) = work;
+    let x = left + (right - left - size.0) / 2;
+    let y = top + (bottom - top - size.1) / 2;
     (x, y)
+}
+
+/// お知らせの文字の高さ・左右の余白・いちばん狭い幅（96 DPI 基準のピクセル）。
+const NOTICE_FONT: i32 = 24;
+const NOTICE_PADDING: i32 = 24;
+const NOTICE_MIN_WIDTH: i32 = 160;
+/// お知らせを出しておく時間（ミリ秒）。文字が多いほど長くする。
+const NOTICE_HOLD_BASE_MS: u64 = 1200;
+const NOTICE_HOLD_PER_CHAR_MS: u64 = 60;
+const NOTICE_HOLD_MIN_MS: u64 = 1500;
+const NOTICE_HOLD_MAX_MS: u64 = 4000;
+
+/// お知らせの四角の大きさと、文字の高さ（実際のピクセル）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoticeShape {
+    pub width: i32,
+    pub height: i32,
+    pub font_height: i32,
+}
+
+/// お知らせを、文字が 1 行で収まる横長の四角にする。`work_width` は作業領域の幅で、その 9 割を
+/// 超えるときは、収まるまで文字を小さくする。
+pub fn notice_shape(text: &str, dpi: u32, work_width: i32) -> NoticeShape {
+    // 文字の幅の見込み（文字の高さの 1/10 を単位にする）。半角は、太字の広い文字に合わせておく。
+    let tenths = text
+        .chars()
+        .map(|c| if c.is_ascii() { 7 } else { 10 })
+        .sum::<i32>()
+        .max(1);
+    let padding = scale_for_dpi(NOTICE_PADDING, dpi);
+    let max_width = (work_width / 10 * 9).max(1);
+    let room = (max_width - padding * 2).max(1);
+    let mut font_height = scale_for_dpi(NOTICE_FONT, dpi);
+    let mut text_width = (font_height * tenths + 9) / 10;
+    if text_width > room {
+        font_height = (room * 10 / tenths).max(1);
+        text_width = room;
+    }
+    NoticeShape {
+        width: (text_width + padding * 2)
+            .max(scale_for_dpi(NOTICE_MIN_WIDTH, dpi))
+            .min(max_width),
+        height: font_height * 2,
+        font_height,
+    }
+}
+
+/// お知らせを出しておく時間（ミリ秒）。入力モードの表示時間（`mode_hold_ms`）をそれより長く
+/// 決めていれば、そちらに合わせる。
+pub fn notice_hold_ms(text: &str, mode_hold_ms: u64) -> u64 {
+    let chars = text.chars().count() as u64;
+    (NOTICE_HOLD_BASE_MS + NOTICE_HOLD_PER_CHAR_MS * chars)
+        .clamp(NOTICE_HOLD_MIN_MS, NOTICE_HOLD_MAX_MS)
+        .max(mode_hold_ms)
 }
 
 /// IME の状態を読み取れたか・読み取れなかったかの記録を、増やしすぎないための控え。
@@ -1253,9 +1322,9 @@ mod tests {
     #[test]
     fn centered_on_secondary_monitor() {
         // 主モニターの右にある 1920x1080 のモニター（作業領域の下 40px はタスクバー）
-        assert_eq!(centered_origin(1920, 0, 3840, 1040, 120), (2820, 460));
+        assert_eq!(centered_origin((1920, 0, 3840, 1040), (120, 120)), (2820, 460));
         // 主モニターの左にある（座標が負）
-        assert_eq!(centered_origin(-1920, 0, 0, 1080, 120), (-1020, 480));
+        assert_eq!(centered_origin((-1920, 0, 0, 1080), (120, 120)), (-1020, 480));
     }
 
     #[test]
@@ -1535,5 +1604,45 @@ mod tests {
         assert!(!rects_touch((200, 40, 201, 60), window));
         assert!(!rects_touch((600, 200, 601, 220), window));
         assert!(!rects_touch((-50, 200, -49, 220), window));
+    }
+
+    #[test]
+    fn notice_is_wide_enough_for_its_text() {
+        // 短い文字でも、いちばん狭い幅より細くしない。
+        let short = notice_shape("失敗", 96, 1920);
+        assert_eq!(short, NoticeShape { width: 160, height: 48, font_height: 24 });
+        // 長い文は、文字の大きさを変えずに横へ広げる。
+        let long = notice_shape("履歴はまだありません", 96, 1920);
+        assert_eq!(long, NoticeShape { width: 288, height: 48, font_height: 24 });
+        // 拡大率に合わせて大きくなる。
+        assert_eq!(notice_shape("履歴はまだありません", 192, 3840).width, 576);
+    }
+
+    #[test]
+    fn notice_never_exceeds_the_work_area() {
+        let text = "あ".repeat(60);
+        let shape = notice_shape(&text, 144, 1366);
+        assert!(shape.width <= 1366 * 9 / 10);
+        assert!(shape.font_height < 36);
+        assert!(shape.font_height * 60 <= shape.width);
+        // 極端に狭くても、0 や負の大きさにしない。
+        let tiny = notice_shape(&text, 96, 5);
+        assert!(tiny.width > 0 && tiny.height > 0 && tiny.font_height > 0);
+    }
+
+    #[test]
+    fn notice_stays_longer_for_longer_text() {
+        assert_eq!(notice_hold_ms("失敗", 400), 1500);
+        assert_eq!(notice_hold_ms(&"あ".repeat(20), 400), 2400);
+        assert_eq!(notice_hold_ms(&"あ".repeat(100), 400), 4000);
+        // 入力モードの表示をもっと長くしていれば、それに合わせる。
+        assert_eq!(notice_hold_ms("失敗", 5000), 5000);
+    }
+
+    #[test]
+    fn wide_rect_near_point_stays_in_the_work_area() {
+        let work = (0, 0, 1920, 1080);
+        assert_eq!(rect_origin_near_point(500, 500, 520, work, (300, 48), 16), (516, 536));
+        assert_eq!(rect_origin_near_point(1900, 1060, 1080, work, (300, 48), 16), (1584, 996));
     }
 }
