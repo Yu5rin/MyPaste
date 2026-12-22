@@ -96,20 +96,58 @@ pub fn sort_by_group(list: &mut Vec<Snippet>, keep: Option<usize>) -> Option<usi
     kept
 }
 
+/// [`move_item`] で動かせるか（「上へ」「下へ」を使えるようにするか）。
+pub fn can_move(list: &[Snippet], index: usize, delta: isize) -> bool {
+    let Some(to) = index.checked_add_signed(delta).filter(|to| *to < list.len()) else {
+        return false;
+    };
+    let (Some(own), Some(other)) = (list.get(index), list.get(to)) else {
+        return false;
+    };
+    let (own, other) = (own.group.trim(), other.group.trim());
+    own == other || (!own.is_empty() && !other.is_empty())
+}
+
+/// 一覧に出る名前が同じものが 2 つ以上ある名前（初めて出てきた順）。キー割り当ての「定型文を
+/// 貼り付け」は名前で選ぶので、同じ名前があると後ろのものを選べない（グループが違えば
+/// `[グループ] 名前` で選べるので、数えない）。
+pub fn duplicate_names(list: &[Snippet]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for name in list.iter().map(display_name) {
+        if !seen.insert(name.clone()) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// 今 `current` 件あるところへ `adding` 件を足すと上限を超えるとき、その理由（超えなければ `None`）。
+pub fn over_limit(current: usize, adding: usize) -> Option<String> {
+    let total = current + adding;
+    (total > MAX_SNIPPETS).then(|| {
+        format!(
+            "定型文は合わせて {MAX_SNIPPETS} 件までです。\n今の {current} 件に {adding} 件を足すと \
+             {total} 件になり、{} 件多すぎます。",
+            total - MAX_SNIPPETS
+        )
+    })
+}
+
 /// 定型文を 1 つ上（`delta` が -1）か下（1）に動かし、動かしたあとの位置を返す。
 /// 隣が同じグループならその定型文と入れ替える。隣が別のグループなら、グループごと隣の
 /// グループと入れ替える（グループ無しは常に先頭なので、グループ無しとは入れ替えない）。
 /// 動かせなければ `None`。`list` は [`sort_by_group`] で並べてあるものとする。
 pub fn move_item(list: &mut [Snippet], index: usize, delta: isize) -> Option<usize> {
-    let to = index.checked_add_signed(delta).filter(|to| *to < list.len())?;
+    if !can_move(list, index, delta) {
+        return None;
+    }
+    let to = index.checked_add_signed(delta)?;
     let group = list.get(index)?.group.trim().to_string();
     let other = list[to].group.trim().to_string();
     if group == other {
         list.swap(index, to);
         return Some(to);
-    }
-    if group.is_empty() || other.is_empty() {
-        return None;
     }
     // 位置 `at` を含む、同じグループの続き（start..end）。
     let block = |list: &[Snippet], at: usize| {
@@ -227,9 +265,12 @@ pub fn from_csv(text: &str) -> Result<Vec<Snippet>, String> {
         let snippet =
             make_in_group(group, name, body).map_err(|e| format!("{} 行目: {e}", i + 1))?;
         snippets.push(snippet);
-        if snippets.len() > MAX_SNIPPETS {
-            return Err(format!("定型文は {MAX_SNIPPETS} 件までです"));
-        }
+    }
+    if snippets.len() > MAX_SNIPPETS {
+        return Err(format!(
+            "定型文は {MAX_SNIPPETS} 件までですが、このファイルには {} 件あります",
+            snippets.len()
+        ));
     }
     sort_by_group(&mut snippets, None);
     Ok(snippets)
@@ -385,6 +426,40 @@ mod tests {
     }
 
     #[test]
+    fn can_move_agrees_with_move_item() {
+        let base = vec![
+            s("n1", "x"),
+            s("n2", "x"),
+            g("A", "a1", "x"),
+            g("A", "a2", "x"),
+            g("B", "b1", "x"),
+        ];
+        for index in 0..=base.len() {
+            for delta in [-1, 1] {
+                let moved = move_item(&mut base.clone(), index, delta).is_some();
+                assert_eq!(can_move(&base, index, delta), moved, "{index} {delta}");
+            }
+        }
+        assert!(!can_move(&[], 0, 1));
+    }
+
+    #[test]
+    fn finds_duplicate_names() {
+        let list = [s("a", "1"), g("G", "a", "2"), s("", "a"), s("a", "3"), g("G", "a", "4"), s("b", "5")];
+        assert_eq!(duplicate_names(&list), ["a", "[G] a"]);
+        assert!(duplicate_names(&list[..2]).is_empty());
+    }
+
+    #[test]
+    fn over_limit_tells_counts() {
+        assert_eq!(over_limit(MAX_SNIPPETS - 1, 1), None);
+        let message = over_limit(990, 15).unwrap();
+        for part in ["990 件", "15 件", "1005 件", "、5 件多すぎます"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
     fn validates() {
         assert_eq!(make(" a ", "x\r\ny").unwrap(), s("a", "x\ny"));
         assert!(make("a", "  \n").is_err());
@@ -438,6 +513,6 @@ mod tests {
         assert_eq!(from_csv("a,b\rc,d").unwrap(), vec![s("a", "b"), s("c", "d")]);
         assert!(from_csv("").unwrap().is_empty());
         let many: String = (0..=MAX_SNIPPETS).map(|i| format!("{i}\n")).collect();
-        assert!(from_csv(&many).is_err());
+        assert!(from_csv(&many).unwrap_err().contains(&format!("{} 件あります", MAX_SNIPPETS + 1)));
     }
 }
