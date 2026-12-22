@@ -438,7 +438,8 @@ pub struct RunningApp {
     pub windows: usize,
 }
 
-/// 開いているウィンドウ（プロセス名と題名。手前から順）を、アプリごとにまとめて名前順に並べる。
+/// 開いているウィンドウ（プロセス名と題名。手前から順）を、アプリごとにまとめて、一覧に出す
+/// 題名の順（同じならプロセス名の順）に並べる。
 pub fn running_apps<'a>(windows: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<RunningApp> {
     let mut apps: Vec<RunningApp> = Vec::new();
     for (name, title) in windows {
@@ -454,16 +455,27 @@ pub fn running_apps<'a>(windows: impl IntoIterator<Item = (&'a str, &'a str)>) -
             }),
         }
     }
-    apps.sort_by(|a, b| a.name.cmp(&b.name));
+    apps.sort_by_cached_key(|a| (a.title.to_lowercase(), a.name.clone()));
     apps
 }
 
-/// 一覧に出す 1 行（例 `EXCEL.EXE　Book1 - Excel（ほか 2 つ）`）。
+/// 一覧の 1 行に出す題名の文字数の上限（後ろのプロセス名が見えるように）。
+const ROW_TITLE_CHARS: usize = 40;
+
+/// 一覧に出す 1 行。見分けやすい題名を先に、プロセス名を後ろに出す
+/// （例 `Book1 - Excel（ほか 2 つ）　[EXCEL.EXE]`）。
 pub fn running_app_row(app: &RunningApp) -> String {
-    let mut row = format!("{}\u{3000}{}", app.name, app.title);
+    if app.title.is_empty() {
+        return format!("[{}]", app.name);
+    }
+    let mut row: String = app.title.chars().take(ROW_TITLE_CHARS).collect();
+    if app.title.chars().count() > ROW_TITLE_CHARS {
+        row.push('…');
+    }
     if app.windows > 1 {
         row.push_str(&format!("（ほか {} つ）", app.windows - 1));
     }
+    row.push_str(&format!("\u{3000}[{}]", app.name));
     row
 }
 
@@ -732,8 +744,15 @@ mod tests {
         ]);
         assert_eq!(apps.len(), 2);
         assert_eq!(apps[0], RunningApp { name: "EXCEL.EXE".into(), title: "Book1 - Excel".into(), windows: 2 });
-        assert_eq!(running_app_row(&apps[0]), "EXCEL.EXE\u{3000}Book1 - Excel（ほか 1 つ）");
-        assert_eq!(running_app_row(&apps[1]), "NOTEPAD.EXE\u{3000}メモ");
+        assert_eq!(running_app_row(&apps[0]), "Book1 - Excel（ほか 1 つ）\u{3000}[EXCEL.EXE]");
+        assert_eq!(running_app_row(&apps[1]), "メモ\u{3000}[NOTEPAD.EXE]");
+        // 題名の順に並べる（大文字と小文字は区別しない）。
+        let apps = running_apps([("a.exe", "zebra"), ("b.exe", "Apple"), ("c.exe", " ")]);
+        assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["C.EXE", "B.EXE", "A.EXE"]);
+        assert_eq!(running_app_row(&apps[0]), "[C.EXE]");
+        // 長い題名は途中まで。
+        let long = RunningApp { name: "A.EXE".into(), title: "あ".repeat(41), windows: 1 };
+        assert_eq!(running_app_row(&long), format!("{}…\u{3000}[A.EXE]", "あ".repeat(40)));
     }
 
     #[test]

@@ -44,7 +44,7 @@ const LBN_DBLCLK: u32 = 2;
 
 /// 画面の中身の大きさ（96 DPI 基準）。
 const CLIENT_W: i32 = 480;
-const CLIENT_H: i32 = 380;
+const CLIENT_H: i32 = 422;
 
 const ITEMS: &[Item] = &[
     item(
@@ -57,9 +57,18 @@ const ITEMS: &[Item] = &[
         52,
     ),
     item(ID_LIST, Kind::ListBox, "", 12, 66, 456, 262),
-    item(ID_REFRESH, Kind::Button, "一覧を更新(&R)", 12, 340, 110, 28),
-    item(ID_OK, Kind::DefaultButton, "追加(&A)", 290, 340, 86, 28),
-    item(ID_CANCEL, Kind::Button, "キャンセル", 382, 340, 86, 28),
+    item(
+        701,
+        Kind::Note,
+        "管理者として動いているアプリは、一覧に出ません（そのアプリでは、キーの置き換えや割り当ても効きません）。",
+        12,
+        336,
+        456,
+        38,
+    ),
+    item(ID_REFRESH, Kind::Button, "一覧を更新(&R)", 12, 382, 110, 28),
+    item(ID_OK, Kind::DefaultButton, "追加(&A)", 290, 382, 86, 28),
+    item(ID_CANCEL, Kind::Button, "キャンセル", 382, 382, 86, 28),
 ];
 
 /// 開いている間の状態。
@@ -88,7 +97,7 @@ pub unsafe fn choose(owner: HWND) -> Option<String> {
         "アプリを選ぶ",
         owner,
     )?;
-    let dpi = GetDpiForWindow(hwnd);
+    let dpi = ui::fit_dpi(GetDpiForWindow(hwnd), CLIENT_W, CLIENT_H);
     let font = ui::create_ui_font(dpi);
     CONTEXT.with(|c| {
         *c.borrow_mut() = Some(Context {
@@ -106,7 +115,7 @@ pub unsafe fn choose(owner: HWND) -> Option<String> {
     let _ = EnableWindow(owner, false);
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
-    ui::focus(hwnd, ID_LIST);
+    focus_list(hwnd);
 
     // 閉じるまでここでメッセージを回す。WM_QUIT を取り出したら、置き直して元のループに任せる。
     let mut msg = MSG::default();
@@ -137,17 +146,31 @@ pub unsafe fn choose(owner: HWND) -> Option<String> {
 unsafe fn fill_list(hwnd: HWND) {
     let previous = selected_name(hwnd);
     let apps = running_apps();
-    let rows: Vec<String> = apps.iter().map(remap_logic::running_app_row).collect();
+    let empty = apps.is_empty();
+    let rows: Vec<String> = if empty {
+        // 1 つも無いことを一覧に出す（選べないよう、一覧ごと使えなくする）。
+        vec!["開いているアプリがありません".to_string()]
+    } else {
+        apps.iter().map(remap_logic::running_app_row).collect()
+    };
     let select = previous
         .and_then(|name| apps.iter().position(|a| a.name == name))
-        .or(if apps.is_empty() { None } else { Some(0) });
+        .or(if empty { None } else { Some(0) });
     ui::set_list_items(hwnd, ID_LIST, &rows, select);
-    ui::set_enabled(hwnd, ID_OK, !apps.is_empty());
+    ui::fit_list_width(hwnd, ID_LIST, &rows);
+    ui::set_enabled(hwnd, ID_LIST, !empty);
+    ui::set_enabled(hwnd, ID_OK, !empty);
     CONTEXT.with(|c| {
         if let Some(context) = c.borrow_mut().as_mut() {
             context.apps = apps;
         }
     });
+}
+
+/// 一覧に移る（選べるアプリが無ければ「一覧を更新」へ）。
+unsafe fn focus_list(hwnd: HWND) {
+    let empty = CONTEXT.with(|c| c.borrow().as_ref().is_none_or(|context| context.apps.is_empty()));
+    ui::focus(hwnd, if empty { ID_REFRESH } else { ID_LIST });
 }
 
 /// 一覧で選んでいるアプリのプロセス名。
