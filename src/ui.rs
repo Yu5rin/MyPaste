@@ -154,6 +154,77 @@ pub unsafe fn ask_yes_no_cancel(owner: HWND, text: &str) -> Option<bool> {
     }
 }
 
+/// 取り返しのつかない操作（消す・捨てる・置き換える）の確認。既定のボタンは「いいえ」なので、
+/// Enter を続けて押しても実行しない。「はい」なら `true`。
+#[allow(dead_code)]
+pub unsafe fn ask_danger(owner: HWND, text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+    let text = wide(text);
+    MessageBoxW(
+        owner,
+        PCWSTR(text.as_ptr()),
+        w!("アタイの貼り付け"),
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) == IDYES
+}
+
+/// ボタンに操作の名前を付けて尋ねる。押したボタンの位置（0 から）を返し、Esc や閉じるボタンなら
+/// `None`。`default` は Enter で押すボタンの位置。
+///
+/// `TaskDialogIndirect` は Common Controls 6（マニフェストで指定）にしか無いので、実行時に
+/// 読み込む（マニフェストの無いテスト用の実行ファイルが起動できなくならないように）。
+/// 使えないときは `None`（何もしない側）を返す。
+#[allow(dead_code)]
+pub unsafe fn ask_choice(owner: HWND, text: &str, buttons: &[&str], default: usize) -> Option<usize> {
+    use windows::core::{s, HRESULT};
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::UI::Controls::{
+        TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
+    };
+    type TaskDialogFn = unsafe extern "system" fn(
+        *const TASKDIALOGCONFIG,
+        *mut i32,
+        *mut i32,
+        *mut BOOL,
+    ) -> HRESULT;
+    // IDCANCEL などと重ならない番号を付ける。
+    const FIRST_ID: i32 = 100;
+
+    let library = LoadLibraryW(w!("comctl32.dll")).ok()?;
+    let proc = GetProcAddress(library, s!("TaskDialogIndirect"))?;
+    let task_dialog: TaskDialogFn = std::mem::transmute(proc);
+
+    let title = wide("アタイの貼り付け");
+    let text = wide(text);
+    let labels: Vec<Vec<u16>> = buttons.iter().map(|label| wide(label)).collect();
+    let items: Vec<TASKDIALOG_BUTTON> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| TASKDIALOG_BUTTON {
+            nButtonID: FIRST_ID + i as i32,
+            pszButtonText: PCWSTR(label.as_ptr()),
+        })
+        .collect();
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszContent: PCWSTR(text.as_ptr()),
+        cButtons: items.len() as u32,
+        pButtons: items.as_ptr(),
+        nDefaultButton: FIRST_ID + default as i32,
+        ..Default::default()
+    };
+    let mut pressed = 0;
+    task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut())
+        .ok()
+        .ok()?;
+    let index = usize::try_from(pressed - FIRST_ID).ok()?;
+    (index < buttons.len()).then_some(index)
+}
+
 /// アプリの終了時に、画面を「保存せず・確かめずに」閉じさせるメッセージ。
 /// 各画面のウィンドウプロシージャで `DestroyWindow` する。
 pub const WM_APP_FORCE_CLOSE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 50;
@@ -415,6 +486,34 @@ pub unsafe fn place_window(hwnd: HWND, dpi: u32, client_w: i32, client_h: i32) {
     let x = work.left + ((work.right - work.left - width) / 2).max(0);
     let y = work.top + ((work.bottom - work.top - height) / 2).max(0);
     let _ = SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/// 画面が作業領域に収まらないとき（小さい画面で表示の拡大率が大きいとき）は、収まる DPI まで
+/// 小さくして返す。返した値でフォントを作り、[`place_window`] と [`layout`] に渡す。
+#[allow(dead_code)]
+pub unsafe fn fit_dpi(dpi: u32, client_w: i32, client_h: i32) -> u32 {
+    let mut frame = RECT::default();
+    let _ = AdjustWindowRectExForDpi(
+        &mut frame,
+        WINDOW_STYLE_FRAME,
+        false,
+        WINDOW_EX_STYLE::default(),
+        dpi,
+    );
+    let work = cursor_work_area();
+    let room_w = work.right - work.left - (frame.right - frame.left);
+    let room_h = work.bottom - work.top - (frame.bottom - frame.top);
+    let shrink = |dpi: u32, need: i32, room: i32| {
+        if need > room && room > 0 {
+            (i64::from(dpi) * i64::from(room) / i64::from(need)) as u32
+        } else {
+            dpi
+        }
+    };
+    let fitted = shrink(dpi, scale(client_w, dpi), room_w);
+    let fitted = shrink(fitted, scale(client_h, fitted), room_h);
+    // 文字が読めなくなるほどは小さくしない。
+    fitted.max(72.min(dpi))
 }
 
 /// 96 DPI 基準の長さを実際の DPI に合わせる。
