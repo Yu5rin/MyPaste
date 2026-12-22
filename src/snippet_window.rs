@@ -2,7 +2,8 @@
 //!
 //! トレイメニューの「定型文の編集...」（または履歴の一覧の右クリック「定型文の編集...」）から開く。
 //! 左に定型文の一覧、右に選んだ定型文のグループ・名前・本文を出す。「新規」で書き始め、書いて
-//! 「追加」で一覧に足し、一覧で選んで書き換えたら「上書き」で直す。「OK」を押すと `settings.json` の
+//! 「追加」で一覧に足す。一覧で選んで書き換えたものは、別の行に移るときや保存するときに、そのまま
+//! 一覧に反映する（「上書き」を押せば、その場で反映する）。「保存して閉じる」を押すと `settings.json` の
 //! `snippets` に書き込み、すぐに履歴の一覧の「定型文」タブで使えるようにする（再起動は要らない）。
 //!
 //! グループを付けた定型文は、一覧に `[グループ] 名前` と出し、同じグループのものを続けて並べる。
@@ -18,11 +19,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindow, MessageBoxW, PostQuitMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, IsWindow, PostQuitMessage,
     SendMessageW, SetForegroundWindow, ShowWindow, CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_LIMITTEXT,
-    HMENU, IDCANCEL, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_YESNOCANCEL, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    HMENU, LB_GETTOPINDEX, LB_SETCURSEL, LB_SETTOPINDEX, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_DPICHANGED, WM_SETFONT, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -57,24 +58,24 @@ const CLIENT_H: i32 = 460;
 /// グループの欄（`ID_GROUP`）は、書き込めるコンボボックスにするため [`create_group_box`] で作る
 /// （ここでは位置と大きさだけを使う）。
 const ITEMS: &[Item] = &[
-    item(600, Kind::Label, "定型文（この順に一覧に並びます）", 12, 8, 270, 22),
+    item(600, Kind::Label, "定型文(&L)（この順に一覧に並びます）", 12, 8, 270, 22),
     item(ID_LIST, Kind::ListBox, "", 12, 32, 270, 332),
     item(ID_UP, Kind::Button, "上へ(&U)", 12, 372, 62, 28),
     item(ID_DOWN, Kind::Button, "下へ(&W)", 78, 372, 62, 28),
     item(ID_NEW, Kind::Button, "新規(&N)", 154, 372, 62, 28),
     item(ID_DELETE, Kind::Button, "削除(&D)", 220, 372, 62, 28),
-    item(604, Kind::Label, "グループ（空でもよい。同じグループはまとめて並べます）", 296, 8, 392, 22),
+    item(604, Kind::Label, "グループ(&G)（空でもよい。同じグループはまとめて並べます）", 296, 8, 392, 22),
     item(ID_GROUP, Kind::Combo, "", 296, 32, 392, 200),
-    item(601, Kind::Label, "名前（空なら、本文の最初の行を一覧に出します）", 296, 64, 392, 22),
+    item(601, Kind::Label, "名前(&M)（空なら、本文の最初の行を一覧に出します）", 296, 64, 392, 22),
     item(ID_NAME, Kind::Edit, "", 296, 88, 392, 24),
-    item(602, Kind::Label, "本文（改行もそのまま貼り付けます）", 296, 120, 392, 22),
+    item(602, Kind::Label, "本文(&B)（改行もそのまま貼り付けます）", 296, 120, 392, 22),
     item(ID_TEXT, Kind::MultiEdit, "", 296, 144, 392, 170),
     item(603, Kind::Note, "{date} は今日の日付、{time} は今の時刻、{datetime} は両方に置き換えて貼り付けます。{ そのものは {{、} は }} と書きます。", 296, 320, 392, 44),
     item(ID_ADD, Kind::Button, "新しい定型文として追加(&A)", 296, 372, 192, 28),
     item(ID_UPDATE, Kind::Button, "選んだ定型文に上書き(&R)", 496, 372, 192, 28),
     item(ID_IMPORT, Kind::Button, "CSV から読み込む(&I)...", 12, 420, 160, 28),
     item(ID_EXPORT, Kind::Button, "CSV に書き出す(&E)...", 178, 420, 160, 28),
-    item(ID_SAVE, Kind::DefaultButton, "OK", 518, 420, 82, 28),
+    item(ID_SAVE, Kind::DefaultButton, "保存して閉じる", 464, 420, 134, 28),
     item(ID_CANCEL, Kind::Button, "キャンセル", 606, 420, 82, 28),
 ];
 
@@ -126,7 +127,7 @@ unsafe fn thread_main(list: Vec<Snippet>) {
         show_message(HWND::default(), "定型文の画面を開けませんでした。", MB_ICONERROR);
         return;
     };
-    let dpi = GetDpiForWindow(hwnd);
+    let dpi = ui::fit_dpi(GetDpiForWindow(hwnd), CLIENT_W, CLIENT_H);
     let font = ui::create_ui_font(dpi);
     let first = list.first().cloned();
     CONTEXT.with(|c| {
@@ -145,6 +146,7 @@ unsafe fn thread_main(list: Vec<Snippet>) {
     ui::create_controls(hwnd, ITEMS.get(group_at + 1..).unwrap_or(&[]), font);
     refresh_list(hwnd, first.as_ref().map(|_| 0));
     load_editor(hwnd, first.as_ref());
+    update_buttons(hwnd);
     ui::place_window(hwnd, dpi, CLIENT_W, CLIENT_H);
     ui::layout(hwnd, ITEMS, dpi);
     WINDOW.set_window(hwnd);
@@ -202,7 +204,14 @@ unsafe fn create_group_box(hwnd: HWND, font: HFONT) {
 unsafe fn refresh_list(hwnd: HWND, select: Option<usize>) {
     let list = list_snapshot();
     let names: Vec<String> = list.iter().map(snippets::display_name).collect();
-    ui::set_list_items(hwnd, ID_LIST, &names, select);
+    // 入れ直しても、見ていた所からなるべく動かさない（選んだ行が外れるときだけ、あとで動く）。
+    let list_box = GetDlgItem(hwnd, ID_LIST).unwrap_or_default();
+    let top = SendMessageW(list_box, LB_GETTOPINDEX, WPARAM(0), LPARAM(0)).0;
+    ui::set_list_items(hwnd, ID_LIST, &names, None);
+    SendMessageW(list_box, LB_SETTOPINDEX, WPARAM(top.max(0) as usize), LPARAM(0));
+    let index = select.map_or(-1, |i| i as isize);
+    SendMessageW(list_box, LB_SETCURSEL, WPARAM(index as usize), LPARAM(0));
+    ui::fit_list_width(hwnd, ID_LIST, &names);
     let typed = get_text(hwnd, ID_GROUP);
     let groups = snippets::groups(&list);
     ui::add_combo_items(hwnd, ID_GROUP, groups.iter().map(String::as_str));
@@ -242,19 +251,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             match (id, code) {
                 (ID_LIST, LBN_SELCHANGE) => on_select(hwnd),
-                (ID_ADD, BN_CLICKED) => {
-                    on_add(hwnd);
-                }
-                (ID_UPDATE, BN_CLICKED) => {
-                    on_update(hwnd);
-                }
+                (ID_ADD, BN_CLICKED) => on_add(hwnd),
+                (ID_UPDATE, BN_CLICKED) => on_update(hwnd),
                 (ID_DELETE, BN_CLICKED) => on_delete(hwnd),
                 (ID_NEW, BN_CLICKED) => on_new(hwnd),
                 (ID_UP, BN_CLICKED) => on_move(hwnd, -1),
                 (ID_DOWN, BN_CLICKED) => on_move(hwnd, 1),
                 (ID_IMPORT, BN_CLICKED) => on_import(hwnd),
                 (ID_EXPORT, BN_CLICKED) => on_export(hwnd),
-                (ID_SAVE, BN_CLICKED) => on_save(hwnd),
+                (ID_SAVE, BN_CLICKED) => on_save(hwnd, false),
                 (ID_CANCEL, BN_CLICKED) => on_close(hwnd),
                 _ => {}
             }
@@ -287,80 +292,165 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-/// 一覧で選んだ定型文を右側に出す。
-unsafe fn on_select(hwnd: HWND) {
-    let shown = CONTEXT.with(|c| c.borrow().as_ref().and_then(|ctx| ctx.shown));
-    if ui::list_index(hwnd, ID_LIST) != shown
-        && editor_differs(hwnd)
-        && !ui::ask_yes_no(
-            hwnd,
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             変更を捨てて、選んだ定型文を表示しますか？",
-        )
-    {
-        refresh_list(hwnd, shown);
-        return;
+/// 使えない操作のボタンを灰色にする（選んでいないときの「削除」「上書き」、端での「上へ」「下へ」）。
+unsafe fn update_buttons(hwnd: HWND) {
+    let selected = ui::list_index(hwnd, ID_LIST);
+    let (up, down) = CONTEXT.with(|c| {
+        let c = c.borrow();
+        let can = |delta| {
+            c.as_ref()
+                .zip(selected)
+                .is_some_and(|(ctx, i)| snippets::can_move(&ctx.list, i, delta))
+        };
+        (can(-1), can(1))
+    });
+    for (id, enabled) in [
+        (ID_UP, up),
+        (ID_DOWN, down),
+        (ID_DELETE, selected.is_some()),
+        (ID_UPDATE, selected.is_some()),
+    ] {
+        // 押したボタンが使えなくなるときは、キーで操作できなくならないよう一覧に移る。
+        if !enabled && GetDlgItem(hwnd, id).is_ok_and(|button| GetFocus() == button) {
+            ui::focus(hwnd, ID_LIST);
+        }
+        ui::set_enabled(hwnd, id, enabled);
     }
-    show_selected(hwnd);
 }
 
-/// 一覧で選んでいる定型文を右側に出す（確かめずに）。
-unsafe fn show_selected(hwnd: HWND) {
-    let index = ui::list_index(hwnd, ID_LIST);
+/// `index` の定型文を一覧で選び、右側に出す（右側の変更は確かめずに捨てる）。`None` なら選択を
+/// 外し、右側を空にする。
+unsafe fn show(hwnd: HWND, index: Option<usize>) {
+    refresh_list(hwnd, index);
+    show_editor(hwnd, index);
+}
+
+/// `index` の定型文を右側に出す（一覧では、もう選んであるとき）。
+unsafe fn show_editor(hwnd: HWND, index: Option<usize>) {
     let snippet = CONTEXT.with(|c| {
         let mut c = c.borrow_mut();
         let ctx = c.as_mut()?;
-        ctx.shown = index;
-        index.and_then(|i| ctx.list.get(i).cloned())
+        ctx.shown = index.filter(|i| *i < ctx.list.len());
+        ctx.shown.and_then(|i| ctx.list.get(i).cloned())
     });
     load_editor(hwnd, snippet.as_ref());
+    update_buttons(hwnd);
+}
+
+/// 右側に出している定型文の位置（新しく書いているときは `None`）。
+fn shown_index() -> Option<usize> {
+    CONTEXT.with(|c| {
+        c.borrow().as_ref().and_then(|ctx| ctx.shown.filter(|i| *i < ctx.list.len()))
+    })
+}
+
+/// 定型文を一覧に入れる（`at` があればその位置のものと置き換え、無ければ足す）。同じグループの
+/// ものが続くよう並べ直し、`follow` の定型文（`None` なら入れたもの）の、並べ直したあとの位置を返す。
+fn store(snippet: Snippet, at: Option<usize>, follow: Option<usize>) -> Option<usize> {
+    CONTEXT.with(|c| {
+        let mut c = c.borrow_mut();
+        let ctx = c.as_mut()?;
+        let at = match at {
+            Some(i) => {
+                *ctx.list.get_mut(i)? = snippet;
+                i
+            }
+            None => {
+                ctx.list.push(snippet);
+                ctx.list.len() - 1
+            }
+        };
+        ctx.dirty = true;
+        snippets::sort_by_group(&mut ctx.list, Some(follow.unwrap_or(at)))
+    })
+}
+
+/// 別の操作に移る前に、右側の変更を片付けて、`target` の定型文を出す。直していた定型文は、そのまま
+/// 一覧に反映する。反映できないとき（入力の誤り）と、まだ追加していない新しい定型文のときだけ、
+/// どうするかを尋ねる（`add_new` なら、新しい定型文は尋ねずに追加する）。追加して `target` が
+/// `None` のときは、追加したものを出す。進んでよければ `true`。戻るときは、何も変えない。
+unsafe fn leave_editor(hwnd: HWND, target: Option<usize>, add_new: bool) -> bool {
+    let shown = shown_index();
+    if !editor_differs(hwnd) {
+        if target != shown {
+            if ui::list_index(hwnd, ID_LIST) == target {
+                show_editor(hwnd, target);
+            } else {
+                show(hwnd, target);
+            }
+        }
+        return true;
+    }
+    if shown.is_none() && !add_new {
+        let answer = ui::ask_choice(
+            hwnd,
+            "右側に書いた定型文は、まだ一覧に追加されていません。",
+            &["追加する", "追加せずに捨てる", "戻る"],
+            0,
+        );
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        match answer {
+            Some(0) => {}
+            Some(1) => {
+                show(hwnd, target);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    let checked = read_editor(hwnd).and_then(|snippet| {
+        match shown {
+            None => snippets::over_limit(list_snapshot().len(), 1).map_or(Ok(()), |e| Err((ID_NAME, e))),
+            Some(_) => Ok(()),
+        }
+        .map(|()| snippet)
+    });
+    match checked {
+        Ok(snippet) => {
+            let index = store(snippet, shown, target);
+            show(hwnd, index);
+            true
+        }
+        Err((id, message)) => {
+            let answer = ui::ask_choice(
+                hwnd,
+                &format!("右側の内容を、一覧に反映できません。\n\n{message}"),
+                &["戻って直す", "変更を捨てる"],
+                0,
+            );
+            if !IsWindow(hwnd).as_bool() {
+                return false;
+            }
+            if answer == Some(1) {
+                show(hwnd, target);
+                return true;
+            }
+            ui::focus(hwnd, id);
+            false
+        }
+    }
+}
+
+/// 一覧で選んだ定型文を右側に出す。
+unsafe fn on_select(hwnd: HWND) {
+    let shown = shown_index();
+    let selected = ui::list_index(hwnd, ID_LIST);
+    if selected != shown && !leave_editor(hwnd, selected, false) && IsWindow(hwnd).as_bool() {
+        // 選び直す前の行に戻す（右側の変更を残す）。
+        refresh_list(hwnd, shown);
+        update_buttons(hwnd);
+    }
 }
 
 /// 「新規」: 一覧の選択を外し、右側を空にして、新しい定型文を書き始める。
 unsafe fn on_new(hwnd: HWND) {
-    if editor_differs(hwnd)
-        && !ui::ask_yes_no(
-            hwnd,
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             変更を捨てて、新しい定型文を書き始めますか？",
-        )
-    {
+    if !leave_editor(hwnd, None, false) {
         return;
     }
-    if !IsWindow(hwnd).as_bool() {
-        return;
-    }
-    CONTEXT.with(|c| {
-        if let Some(ctx) = c.borrow_mut().as_mut() {
-            ctx.shown = None;
-        }
-    });
-    refresh_list(hwnd, None);
-    load_editor(hwnd, None);
+    show(hwnd, None);
     ui::focus(hwnd, ID_NAME);
-}
-
-/// 同じ名前（一覧に出る名前。グループがあればグループも同じ）の定型文が、`except` 以外にあるか。
-/// キー割り当ての「定型文を貼り付け」は名前で選ぶので、同じ名前が 2 つあると後ろのものを選べない
-/// （グループが違えば `[グループ] 名前` で選べるので、知らせない）。
-fn name_taken(list: &[Snippet], snippet: &Snippet, except: Option<usize>) -> bool {
-    let name = snippets::display_name(snippet);
-    list.iter()
-        .enumerate()
-        .any(|(i, s)| Some(i) != except && snippets::display_name(s) == name)
-}
-
-/// 同じ名前の定型文があることを知らせ、それでも続けるかを尋ねる。
-unsafe fn confirm_same_name(hwnd: HWND, snippet: &Snippet) -> bool {
-    ui::ask_yes_no(
-        hwnd,
-        &format!(
-            "同じ名前の定型文「{}」がすでにあります。\n\n\
-             キー割り当ての「定型文を貼り付け」は名前で選ぶため、同じ名前が 2 つあると、\
-             上にあるものだけが貼り付けられます。このまま続けますか？",
-            snippets::display_name(snippet)
-        ),
-    ) && IsWindow(hwnd).as_bool()
 }
 
 /// 右側が、出している定型文（新しく書くときは空）から変えられているか。
@@ -380,74 +470,37 @@ unsafe fn editor_differs(hwnd: HWND) -> bool {
     }
 }
 
-/// 右側の内容を、新しい定型文として一覧の最後に足す。
-unsafe fn on_add(hwnd: HWND) -> bool {
+/// 右側の内容を、新しい定型文として一覧の最後（グループがあれば、そのグループの最後）に足す。
+unsafe fn on_add(hwnd: HWND) {
     let snippet = match read_editor(hwnd) {
         Ok(snippet) => snippet,
         Err((id, message)) => {
             ui::report_invalid(hwnd, id, &message);
-            return false;
+            return;
         }
     };
-    if list_snapshot().len() >= snippets::MAX_SNIPPETS {
-        show_message(
-            hwnd,
-            &format!("定型文は {} 件までです。", snippets::MAX_SNIPPETS),
-            MB_ICONWARNING,
-        );
-        return false;
+    if let Some(message) = snippets::over_limit(list_snapshot().len(), 1) {
+        show_message(hwnd, &message, MB_ICONWARNING);
+        return;
     }
-    if name_taken(&list_snapshot(), &snippet, None) && !confirm_same_name(hwnd, &snippet) {
-        return false;
-    }
-    let index = CONTEXT.with(|c| {
-        let mut c = c.borrow_mut();
-        let ctx = c.as_mut()?;
-        ctx.list.push(snippet);
-        // 同じグループの最後に入るよう並べ直す。
-        let last = ctx.list.len() - 1;
-        let index = snippets::sort_by_group(&mut ctx.list, Some(last));
-        ctx.dirty = true;
-        ctx.shown = index;
-        index
-    });
-    refresh_list(hwnd, index);
-    true
+    let index = store(snippet, None, None);
+    show(hwnd, index);
 }
 
-/// 一覧で選んでいる定型文を、右側の内容で書き換える。
-unsafe fn on_update(hwnd: HWND) -> bool {
-    let Some(index) = ui::list_index(hwnd, ID_LIST) else {
-        show_message(
-            hwnd,
-            "上書きする定型文を、左の一覧で選んでください。新しく足すときは「新しい定型文として追加」を押します。",
-            MB_ICONWARNING,
-        );
-        return false;
+/// 一覧で選んでいる定型文を、右側の内容で書き換える（選んでいないときは押せない）。
+unsafe fn on_update(hwnd: HWND) {
+    let Some(index) = shown_index() else {
+        return;
     };
-    let snippet = match read_editor(hwnd) {
-        Ok(snippet) => snippet,
-        Err((id, message)) => {
-            ui::report_invalid(hwnd, id, &message);
-            return false;
+    match read_editor(hwnd) {
+        Ok(snippet) => {
+            if editor_differs(hwnd) {
+                let index = store(snippet, Some(index), None);
+                show(hwnd, index);
+            }
         }
-    };
-    if name_taken(&list_snapshot(), &snippet, Some(index)) && !confirm_same_name(hwnd, &snippet) {
-        return false;
+        Err((id, message)) => ui::report_invalid(hwnd, id, &message),
     }
-    let index = CONTEXT.with(|c| {
-        let mut c = c.borrow_mut();
-        let ctx = c.as_mut()?;
-        let slot = ctx.list.get_mut(index)?;
-        *slot = snippet;
-        // グループを変えたときは、そのグループの所へ動く。
-        let index = snippets::sort_by_group(&mut ctx.list, Some(index));
-        ctx.dirty = true;
-        ctx.shown = index;
-        index
-    });
-    refresh_list(hwnd, index);
-    true
 }
 
 /// 一覧で選んでいる定型文を消す。
@@ -456,7 +509,7 @@ unsafe fn on_delete(hwnd: HWND) {
         return;
     };
     let name = list_snapshot().get(index).map(snippets::display_name).unwrap_or_default();
-    if !ui::ask_yes_no(hwnd, &format!("定型文「{name}」を削除しますか？")) || !IsWindow(hwnd).as_bool()
+    if !ui::ask_danger(hwnd, &format!("定型文「{name}」を削除しますか？")) || !IsWindow(hwnd).as_bool()
     {
         return;
     }
@@ -470,42 +523,38 @@ unsafe fn on_delete(hwnd: HWND) {
         ctx.dirty = true;
         (!ctx.list.is_empty()).then(|| index.min(ctx.list.len() - 1))
     });
-    refresh_list(hwnd, next);
-    show_selected(hwnd);
+    show(hwnd, next);
 }
 
 /// 一覧で選んでいる定型文を上下に動かす。グループの境目では、グループごと動かす
 /// （[`snippets::move_item`]）。
 unsafe fn on_move(hwnd: HWND, delta: isize) {
-    let Some(index) = ui::list_index(hwnd, ID_LIST) else {
+    // 直している途中なら、先に反映する（グループを変えていると、並びも変わるため）。
+    if !leave_editor(hwnd, shown_index(), false) {
         return;
-    };
+    }
     let moved = CONTEXT.with(|c| {
         let mut c = c.borrow_mut();
         let ctx = c.as_mut()?;
-        let shown = ctx.shown.and_then(|s| ctx.list.get(s).cloned().map(|snippet| (s, snippet)));
-        let to = snippets::move_item(&mut ctx.list, index, delta)?;
+        let to = snippets::move_item(&mut ctx.list, ctx.shown?, delta)?;
         ctx.dirty = true;
-        // 右側に出している定型文の、動かしたあとの位置（同じ中身が 2 つあっても、出す中身は同じ）。
-        ctx.shown = shown.and_then(|(s, snippet)| {
-            if s == index {
-                Some(to)
-            } else {
-                ctx.list.iter().position(|x| *x == snippet)
-            }
-        });
+        ctx.shown = Some(to);
         Some(to)
     });
     if let Some(to) = moved {
         refresh_list(hwnd, Some(to));
     }
+    update_buttons(hwnd);
 }
 
 /// CSV で選べるファイルの種類。
 const CSV_FILTER: &str = "CSV ファイル (*.csv)\0*.csv\0すべてのファイル (*.*)\0*.*\0";
 
-/// 「CSV から読み込む...」: 今の一覧の後ろに足すか、置き換える（「保存」を押すまでは使わない）。
+/// 「CSV から読み込む...」: 今の一覧に足すか、置き換える（「保存して閉じる」を押すまでは使わない）。
 unsafe fn on_import(hwnd: HWND) {
+    if !leave_editor(hwnd, shown_index(), false) {
+        return;
+    }
     let Some(path) = ui::choose_file(hwnd, false, CSV_FILTER, "csv", "") else {
         return;
     };
@@ -544,60 +593,75 @@ unsafe fn on_import(hwnd: HWND) {
     let append = if current == 0 {
         true
     } else {
-        let text = ui::wide(&format!(
-            "{} 件の定型文を読み込みます。\n\n「はい」: 今の {current} 件に足す（グループのあるものは、同じグループの所に並べる）\n\
-             「いいえ」: 今の定型文を消して、読み込んだものに置き換える",
-            imported.len()
-        ));
-        match MessageBoxW(
+        let answer = ui::ask_choice(
             hwnd,
-            windows::core::PCWSTR(text.as_ptr()),
-            w!("アタイの貼り付け"),
-            MB_YESNOCANCEL | MB_ICONQUESTION,
-        ) {
-            IDCANCEL => return,
-            answer => answer == IDYES,
+            &format!(
+                "{} 件の定型文を読み込みます。今ある {current} 件をどうしますか？\n\n\
+                 「追加する」: 今の定型文を残して足します（同じグループのものは、続けて並べます）。\n\
+                 「置き換える」: 今の定型文をすべて消して、読み込んだものだけにします。",
+                imported.len()
+            ),
+            &["追加する", "置き換える", "キャンセル"],
+            0,
+        );
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        match answer {
+            Some(0) => true,
+            Some(1) => {
+                let question = format!(
+                    "今の {current} 件の定型文を消して、読み込んだ {} 件に置き換えますか？",
+                    imported.len()
+                );
+                if !ui::ask_danger(hwnd, &question) || !IsWindow(hwnd).as_bool() {
+                    return;
+                }
+                false
+            }
+            _ => return,
         }
     };
+    if append {
+        if let Some(message) = snippets::over_limit(current, imported.len()) {
+            show_message(
+                hwnd,
+                &format!("読み込めませんでした。\n\n{message}\n\n不要な定型文を減らしてから、もう一度読み込んでください。"),
+                MB_ICONWARNING,
+            );
+            return;
+        }
+    }
     let count = imported.len();
-    let result = CONTEXT.with(|c| {
+    let first = CONTEXT.with(|c| {
         let mut c = c.borrow_mut();
         let ctx = c.as_mut()?;
         if !append {
             ctx.list.clear();
         }
-        if ctx.list.len() + imported.len() > snippets::MAX_SNIPPETS {
-            return Some(Err(()));
-        }
         let first = ctx.list.len();
         ctx.list.extend(imported);
-        // 読み込んだ定型文も、同じグループの所へ並べる。
-        let first = snippets::sort_by_group(&mut ctx.list, Some(first)).unwrap_or(0);
         ctx.dirty = true;
-        Some(Ok(first))
+        // 読み込んだ定型文も、同じグループの所へ並べる。
+        snippets::sort_by_group(&mut ctx.list, Some(first))
     });
-    match result {
-        Some(Ok(first)) => {
-            refresh_list(hwnd, Some(first));
-            show_selected(hwnd);
-            log::info!("定型文を CSV から読み込みました（{count} 件）");
-            show_message(
-                hwnd,
-                &format!("{count} 件の定型文を読み込みました。「OK」を押すと保存して、使えるようになります。"),
-                MB_ICONINFORMATION,
-            );
-        }
-        Some(Err(())) => show_message(
-            hwnd,
-            &format!("定型文は合わせて {} 件までです。", snippets::MAX_SNIPPETS),
-            MB_ICONWARNING,
-        ),
-        None => {}
+    if first.is_none() {
+        return;
     }
+    show(hwnd, first);
+    log::info!("定型文を CSV から読み込みました（{count} 件）");
+    show_message(
+        hwnd,
+        &format!("{count} 件の定型文を読み込みました。「保存して閉じる」を押すと、使えるようになります。"),
+        MB_ICONINFORMATION,
+    );
 }
 
 /// 「CSV に書き出す...」: 一覧にある定型文（保存前のものも含む）を CSV にする。
 unsafe fn on_export(hwnd: HWND) {
+    if !leave_editor(hwnd, shown_index(), false) {
+        return;
+    }
     let list = list_snapshot();
     if list.is_empty() {
         show_message(hwnd, "書き出す定型文がありません。", MB_ICONWARNING);
@@ -620,29 +684,38 @@ unsafe fn on_export(hwnd: HWND) {
     }
 }
 
-/// 「保存」: settings.json に書き、すぐに使えるようにして閉じる。
-unsafe fn on_save(hwnd: HWND) {
-    // 右側を書き換えたまま「更新」「追加」を押し忘れていないか確かめる。反映しようとして
-    // 入力に誤りがあれば、保存をやめて直してもらう（黙って捨てない）。
-    if editor_differs(hwnd) {
-        let selected = ui::list_index(hwnd, ID_LIST).is_some();
-        let question = if selected {
-            "右側で変更した内容が、まだ一覧に反映されていません。\n\
-             選んでいる定型文に反映してから保存しますか？\n\n\
-             「いいえ」を選ぶと、右側の変更は保存しません。"
+/// 「保存して閉じる」: settings.json に書き、すぐに使えるようにして閉じる。`add_new` なら、まだ追加して
+/// いない新しい定型文も、尋ねずに追加してから保存する。
+unsafe fn on_save(hwnd: HWND, add_new: bool) {
+    // 直している途中のものはそのまま反映する。まだ追加していない新しい定型文は、押し忘れると
+    // 保存されないので、追加するかを尋ねる。
+    if !leave_editor(hwnd, shown_index(), add_new) {
+        return;
+    }
+    let loaded = CONTEXT.with(|c| c.borrow().as_ref().map(|ctx| ctx.loaded.clone()).unwrap_or_default());
+    // 同じ名前の定型文を、この画面で新しく作っていたら知らせる（前からあるものは、毎回は知らせない）。
+    let known = snippets::duplicate_names(&loaded);
+    let same: Vec<String> = snippets::duplicate_names(&list_snapshot())
+        .into_iter()
+        .filter(|name| !known.contains(name))
+        .collect();
+    if let Some(first) = same.first() {
+        let others = if same.len() > 1 {
+            format!("など {} 組", same.len())
         } else {
-            "右側に書いた定型文が、まだ一覧に追加されていません。\n\
-             新しい定型文として追加してから保存しますか？\n\n\
-             「いいえ」を選ぶと、右側の内容は保存しません。"
+            String::new()
         };
-        if ui::ask_yes_no(hwnd, question) {
-            if !IsWindow(hwnd).as_bool() {
-                return;
-            }
-            let applied = if selected { on_update(hwnd) } else { on_add(hwnd) };
-            if !applied {
-                return;
-            }
+        let answer = ui::ask_choice(
+            hwnd,
+            &format!(
+                "同じ名前の定型文があります（「{first}」{others}）。\n\n\
+                 キー割り当ての「定型文を貼り付け」は名前で選ぶため、上にあるものだけが貼り付けられます。",
+            ),
+            &["このまま保存する", "戻る"],
+            1,
+        );
+        if answer != Some(0) {
+            return;
         }
     }
     // 確かめている間に、アプリの終了で画面が閉じられていたら、保存しない。
@@ -651,7 +724,6 @@ unsafe fn on_save(hwnd: HWND) {
     }
     // 開いている間に、ほかの場所（履歴の一覧の「定型文に登録」など）で足された定型文があれば、
     // 消してしまわないよう、残すかを尋ねる。
-    let loaded = CONTEXT.with(|c| c.borrow().as_ref().map(|ctx| ctx.loaded.clone()).unwrap_or_default());
     let current = list_snapshot();
     let added: Vec<Snippet> = config::Settings::load()
         .snippets
@@ -661,24 +733,36 @@ unsafe fn on_save(hwnd: HWND) {
         .map(snippets::normalize)
         .filter(|s| !loaded.contains(s) && !current.contains(s))
         .collect();
-    if !added.is_empty()
-        && ui::ask_yes_no(
+    if !added.is_empty() {
+        let answer = ui::ask_choice(
             hwnd,
             &format!(
                 "この画面を開いたあとで、ほかの場所で定型文が {} 件足されています\n\
-                 （履歴の一覧の「定型文に登録」など）。一覧の最後に残して保存しますか？\n\n\
-                 「いいえ」を選ぶと、その定型文は消えます。",
+                 （履歴の一覧の「定型文に登録」など）。",
                 added.len()
             ),
-        )
-    {
-        CONTEXT.with(|c| {
-            if let Some(ctx) = c.borrow_mut().as_mut() {
-                ctx.list.extend(added);
-                ctx.list.truncate(snippets::MAX_SNIPPETS);
-                snippets::sort_by_group(&mut ctx.list, None);
+            &["残して保存する", "消して保存する", "戻る"],
+            0,
+        );
+        match answer {
+            Some(0) => {
+                if let Some(message) = snippets::over_limit(current.len(), added.len()) {
+                    show_message(hwnd, &format!("保存できませんでした。\n\n{message}"), MB_ICONWARNING);
+                    return;
+                }
+                CONTEXT.with(|c| {
+                    if let Some(ctx) = c.borrow_mut().as_mut() {
+                        ctx.list.extend(added);
+                        // 並べ直しても、右側に出しているものの位置を保つ（保存に失敗して画面に
+                        // 残ったときに、別の定型文を書き換えないように）。
+                        ctx.shown = snippets::sort_by_group(&mut ctx.list, ctx.shown);
+                    }
+                });
+                show(hwnd, shown_index());
             }
-        });
+            Some(1) => {}
+            _ => return,
+        }
     }
     if !IsWindow(hwnd).as_bool() {
         return;
@@ -699,12 +783,29 @@ unsafe fn on_save(hwnd: HWND) {
     let _ = DestroyWindow(hwnd);
 }
 
-/// 「キャンセル」・閉じるボタン: 保存していない変更があれば確かめてから閉じる。
+/// 「キャンセル」・閉じるボタン: 保存していない変更があれば、保存するかを尋ねてから閉じる。
 unsafe fn on_close(hwnd: HWND) {
+    let unadded = shown_index().is_none() && editor_differs(hwnd);
     let dirty =
         CONTEXT.with(|c| c.borrow().as_ref().is_some_and(|ctx| ctx.dirty)) || editor_differs(hwnd);
-    if dirty && !ui::ask_yes_no(hwnd, "保存していない変更があります。保存せずに閉じますか？") {
-        return;
+    if dirty {
+        let text = if unadded {
+            "保存していない変更があります（右側に書いた、まだ追加していない定型文も含みます）。"
+        } else {
+            "保存していない変更があります。"
+        };
+        let answer = ui::ask_choice(hwnd, text, &["保存する", "保存しない", "戻る"], 0);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        match answer {
+            Some(0) => {
+                on_save(hwnd, true);
+                return;
+            }
+            Some(1) => {}
+            _ => return,
+        }
     }
     let _ = DestroyWindow(hwnd);
 }
