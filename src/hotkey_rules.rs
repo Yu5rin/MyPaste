@@ -642,7 +642,7 @@ pub const ACTIONS: [ActionInfo; 12] = [
         key: "paste_snippet",
         name: "定型文を貼り付け",
         value_label: Some("定型文の名前（定型文の画面の一覧に出ている名前）"),
-        hint: "登録した定型文を、一覧を出さずにすぐ貼り付けます。{date} などは貼り付けるときに置き換えます。名前が見つからないときは、画面に「なし」と出ます。",
+        hint: "登録した定型文を、一覧を出さずにすぐ貼り付けます。{date} などは貼り付けるときに置き換えます。名前が見つからないときは、画面に「定型文が見つかりません」と出ます。",
         uses_args: false,
         uses_transforms: false,
         uses_steps: false,

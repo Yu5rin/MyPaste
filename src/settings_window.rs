@@ -215,7 +215,7 @@ const BADGE_PLACES: [(Badge, &str); 2] = [
 
 /// 「入力モード」のページ。
 const PAGE_IME: &[Item] = &[
-    item(ID_IME_ENABLED, Kind::Check, "入力モード（あ / A）を表示する（メニューの「入力モードの表示」と同じ）", 16, 44, 528, 22),
+    item(ID_IME_ENABLED, Kind::Check, "入力モード（あ / A）を表示する（メニューの「入力モードを表示する」と同じ）", 16, 44, 528, 22),
     item(220, Kind::Group, "切り替えたとき", 12, 70, 536, 224),
     item(ID_FLASH, Kind::Check, "切り替えたときに、画面に大きく表示する", 24, 90, 512, 22),
     item(221, Kind::Label, "表示する位置", 24, 118, 112, 24),
